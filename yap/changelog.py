@@ -1,6 +1,12 @@
 """Short release notes shown in the What's new dialog, newest first."""
 
 CHANGES = [
+    ("1.9.3", [
+        "A dictation that can't be pasted is kept in History, and you can start the next one straight away.",
+        "Learned fixes keep the full stop or comma after them; \"25 mm\" and \"100 Ah\" are no longer cut as fillers.",
+        "Dictated words stay out of the log, and clearing history removes the ones older versions put there.",
+        "A screen recording cut off by a crash still plays, and Ctrl alone no longer records after locking the PC.",
+    ]),
     ("1.9.2", [
         "If the GPU stops responding (driver reset, sleep), Yap reloads the speech model instead of failing every dictation.",
         "Fixed a crash right after that reload, when Yap switched to the CPU.",
