@@ -1,6 +1,9 @@
 """Short release notes shown in the What's new dialog, newest first."""
 
 CHANGES = [
+    ("1.10.0", [
+        "Live words: see what you're saying above the visual while you talk. Turn it off in Settings.",
+    ]),
     ("1.9.3", [
         "A dictation that can't be pasted is kept in History, and you can start the next one straight away.",
         "Learned fixes keep the full stop or comma after them; \"25 mm\" and \"100 Ah\" are no longer cut as fillers.",
