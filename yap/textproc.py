@@ -487,6 +487,16 @@ def clean(text, cfg):
     return text
 
 
+def preview(text, cfg, cut):
+    """Rough words to show while someone is still talking; `cut` means the audio started mid-sentence."""
+    if cut:
+        text = text.partition(" ")[2]  # the first word was probably sliced in half
+    if cfg["remove_fillers"]:
+        text = _FILLERS.sub(_drop_filler, text)
+    text = fix_words(text, cfg).strip().rstrip(".,?!")  # the model ends every clip like a sentence
+    return "…" + text if cut and text else text
+
+
 # ---- email layout: "Hey Ben, can you look at this, thanks" -> greeting, body and sign-off lines ----
 _GREETING = re.compile(
     r"\s*((?:hi|hey|hello|hiya|dear|greetings|good\s+(?:morning|afternoon|evening)|morning|afternoon|evening)"

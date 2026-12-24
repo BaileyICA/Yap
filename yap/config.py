@@ -63,6 +63,8 @@ DEFAULTS = {
     "history_days": 0,
     # Speaking visual: "dog" (runs while you talk, default), "bars", "wave", "orb", or "dots".
     "overlay_style": "dog",
+    # Show the words above the speaking visual while you talk (a rough version; the pasted text is more accurate).
+    "live_words": True,
     # Ask GitHub a few times a day whether a newer Yap is out (only the version number is fetched).
     "check_for_updates": True,
     # Words/names to get right. Near-misses in the transcript are snapped to these

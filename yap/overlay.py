@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 
 BASE_W, BASE_H = 300, 64  # logical pixels; scaled by the display DPI at runtime
+LIVE_W, LIVE_H = 460, 64  # room above the pill for two lines of live words
 BG = "#101015"
 KEY = "#010101"  # transparent colour, so the pill can be rounded
 
@@ -67,6 +68,10 @@ class Overlay:
     def set_style(self, style):
         self._q.put(("style", style if style in STYLES else "dog", None))
 
+    def live(self, text):
+        """Words heard so far, shown above the pill while listening."""
+        self._q.put(("live", text, None))
+
     def level(self, v):
         self._level = v
 
@@ -85,7 +90,10 @@ class Overlay:
         root.attributes("-topmost", True, "-alpha", 0.96, "-transparentcolor", KEY)
         root.configure(bg=KEY)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"{W}x{H}+{(sw - W) // 2}+{sh - H - int(70 * S)}")
+        LW, LH = int(LIVE_W * S), int(LIVE_H * S)
+        root.geometry(f"{LW}x{LH + H}+{(sw - LW) // 2}+{sh - H - LH - int(70 * S)}")
+        words_cv = tk.Canvas(root, width=LW, height=LH, bg=KEY, highlightthickness=0)
+        words_cv.pack()
         cv = tk.Canvas(root, width=W, height=H, bg=KEY, highlightthickness=0)
         cv.pack()
         r = H // 2
@@ -96,7 +104,7 @@ class Overlay:
         caption = cv.create_text(W // 2, H - int(8 * S), text="", fill="#8e8e93", font=("Segoe UI", 7))
         root.withdraw()
 
-        st = {"kind": None, "text": "", "amp": 0.0, "t0": time.time(), "last": time.time()}
+        st = {"kind": None, "text": "", "amp": 0.0, "t0": time.time(), "last": time.time(), "live_w": 0}
         # The dog's run: position, gallop clock, distance since the last paw print, and what it left behind.
         pup = {"x": 0.0, "legs": 0.0, "dist": 0.0, "foot": 0, "prints": [], "dirt": [], "n": 0}
         # Only the selected visual exists; its coordinates are rewritten every frame.
@@ -139,7 +147,31 @@ class Overlay:
             ex = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
             u.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
 
+        def show_live(text):
+            """Draw the end of `text` in a rounded box: as many words as fit on two lines."""
+            pad, bottom = int(14 * S), LH - int(8 * S)
+            words_cv.delete("all")
+            item = words_cv.create_text(LW // 2, bottom - int(8 * S), text=text, fill="#e8e8ee", anchor="s",
+                                        width=LW - 2 * pad, font=("Segoe UI", 11))
+            words = text.split()
+            while len(words) > 1 and words_cv.bbox(item)[1] < int(6 * S):
+                words = words[1:]
+                words_cv.itemconfig(item, text="…" + " ".join(words))
+            x0, y0, x1, _ = words_cv.bbox(item)
+            # A box that only ever grows doesn't jitter as the words change.
+            st["live_w"] = half = max(st["live_w"], (x1 - x0) // 2 + pad)
+            left, right, top, c = LW // 2 - half, LW // 2 + half, y0 - int(6 * S), int(14 * S)
+            words_cv.create_polygon(left, top, left + c, top, right - c, top, right, top, right, top + c,
+                                    right, bottom - c, right, bottom, right - c, bottom, left + c, bottom,
+                                    left, bottom, left, bottom - c, left, top + c, smooth=True, fill=BG, outline="")
+            words_cv.tag_raise(item)
+
+        def clear_live():
+            words_cv.delete("all")
+            st["live_w"] = 0
+
         def apply(kind, text):
+            clear_live()
             if kind != st["kind"]:
                 cv.delete("paw")
                 pup.update(x=24 * S, legs=0.0, dist=0.0, prints=[], dirt=[])
@@ -361,7 +393,11 @@ class Overlay:
                     cmd, kind, text = self._q.get_nowait()
                     if cmd == "hide":
                         root.withdraw()
+                        clear_live()
                         st["kind"] = None
+                    elif cmd == "live":
+                        if st["kind"] == "listening":
+                            show_live(kind)
                     elif cmd == "style":
                         self.style = kind
                         build()

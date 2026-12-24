@@ -56,28 +56,31 @@ class Transcriber:
         self.device = None
         self.name = None
         self.beam = 1
+        self._lock = threading.Lock()  # live words and finished dictations take turns with the model
         self._vad_lock = threading.Lock()  # dictation and meeting processing can both reach for it
         # Freeing a CUDA session after the GPU context dies aborts the whole process (0xc0000409),
         # so models replaced by a reload are parked here for the life of the process instead.
         self._retired = []
 
     def load(self):
-        if self.device == "cuda":
-            self._retired.append((self.model, self.vad))
-        self.vad = None  # wraps the old model; rebuilt from the new one on next use
-        if self.engine == "whisper":
-            self._load_whisper()
-        else:
-            self._load_parakeet()
+        with self._lock:
+            if self.device == "cuda":
+                self._retired.append((self.model, self.vad))
+            self.vad = None  # wraps the old model; rebuilt from the new one on next use
+            if self.engine == "whisper":
+                self._load_whisper()
+            else:
+                self._load_parakeet()
         self.log(f"Model ready: {self.name} on {self.device}.")
 
     def transcribe(self, audio):
-        if self.engine == "whisper":
-            text = " ".join(s.text.strip() for s in self._whisper_segments(audio)).strip()
-        elif len(audio) > 16000 * _PARAKEET_MAX_CLIP_S:
-            text = " ".join(s.text.strip() for s in self._parakeet_vad().recognize(audio)).strip()
-        else:
-            text = self.model.recognize(audio).strip()
+        with self._lock:
+            if self.engine == "whisper":
+                text = " ".join(s.text.strip() for s in self._whisper_segments(audio)).strip()
+            elif len(audio) > 16000 * _PARAKEET_MAX_CLIP_S:
+                text = " ".join(s.text.strip() for s in self._parakeet_vad().recognize(audio)).strip()
+            else:
+                text = self.model.recognize(audio).strip()
         if not re.search(r"\w", text) or (len(audio) < 16000 * 2 and text.lower() in _HALLUCINATIONS):
             return ""  # a breath or click can come back as "-."
         return text

@@ -88,6 +88,18 @@ class Recorder:
         self._chunks = []
         self._stream = open_input(self.microphone, self._cb, self.log)
 
+    def tail(self, seconds):
+        """(the last `seconds` recorded so far, whether anything came before that)."""
+        need, chunks = int(seconds * SAMPLE_RATE), []
+        with self._lock:
+            for chunk in reversed(self._chunks):
+                if need <= 0:
+                    break
+                chunks.append(chunk[-need:])
+                need -= len(chunk)
+            cut = sum(map(len, chunks)) < sum(map(len, self._chunks))
+        return (np.concatenate(chunks[::-1]) if chunks else np.zeros(0, dtype=np.float32)), cut
+
     def stop(self):
         if self._stream is None:
             return np.zeros(0, dtype=np.float32)

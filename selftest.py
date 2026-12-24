@@ -196,17 +196,21 @@ class _Pill:
     def level(self, _value):
         pass
 
+    def live(self, text):
+        self.words = text
+
 
 @contextlib.contextmanager
-def _dictation(transcribe, insert):
+def _dictation(transcribe, insert, live_words=False):
     """A real App with a pretend mic, speech model, pill and paste, and its worker running."""
     from yap import app
 
     with _sandbox(), mock.patch.object(app, "Overlay", _Pill), mock.patch.object(app, "insert", insert), \
             mock.patch.object(app.keyboard, "send"):
         a = app.App()
-        a.cfg.update(learn_hand_fixes=False, email_formatting=False)
-        a.recorder = SimpleNamespace(start=lambda: None, stop=lambda: np.zeros(16000, dtype=np.float32))
+        a.cfg.update(learn_hand_fixes=False, email_formatting=False, live_words=live_words)
+        a.recorder = SimpleNamespace(start=lambda: None, stop=lambda: np.zeros(16000, dtype=np.float32),
+                                     tail=lambda _seconds: (np.zeros(8000, dtype=np.float32), False))
         a.tr = SimpleNamespace(load=lambda: None, device="cpu", transcribe=transcribe)
         threading.Thread(target=a.worker, daemon=True).start()
         _wait(lambda: a.state == "idle", "the model to load")
@@ -294,6 +298,52 @@ def _dictate():
         if "secret" in log or "10:00:03 Model ready" not in log:
             raise RuntimeError(f"clearing history left the log as {log!r}")
     return "failed paste kept, back-to-back dictations, cancel, pill, private log"
+
+
+def _live_words():
+    """Words appear while recording, and nothing about them can disturb the dictation itself."""
+    from yap.audio import Recorder
+
+    cfg = {**config.DEFAULTS, "replacements": {"open ai": "OpenAI"}}
+    for heard, cut, want in (("um ask open ai about it.", False, "ask OpenAI about it"),
+                             ("aph ask open ai?", True, "…ask OpenAI"), ("", False, ""), ("aph", True, "")):
+        if (got := textproc.preview(heard, cfg, cut)) != want:
+            raise RuntimeError(f"preview {heard!r} -> {got!r}, expected {want!r}")
+
+    r = Recorder()
+    r._chunks = [np.full(8000, n, dtype=np.float32) for n in range(4)]
+    (short, cut), (whole, uncut) = r.tail(0.75), r.tail(12)
+    if (len(short), short[0], short[-1], cut, len(whole), uncut) != (12000, 2, 3, True, 32000, False):
+        raise RuntimeError("the recorder gave the wrong piece of audio")
+
+    pasted = []
+    with _dictation(lambda _audio: "hello there", lambda text, _method: pasted.append(text), live_words=True) as a:
+        a.start_rec("hold")
+        _wait(lambda: getattr(a.overlay, "words", "") == "hello there", "live words")
+        a.stop_rec()
+        _wait(lambda: a.state == "idle", "the dictation")
+        a.overlay.words = None
+        a.cfg["live_words"] = False
+        a.start_rec("hold")
+        time.sleep(0.8)
+        a.stop_rec()
+        _wait(lambda: a.state == "idle", "the dictation")
+        if a.overlay.words is not None:
+            raise RuntimeError("live words shown with the setting off")
+
+    def broken(_audio):
+        if a.state == "recording":
+            raise RuntimeError("preview failed")
+        return "still works"
+
+    with _dictation(broken, lambda text, _method: pasted.append(text), live_words=True) as a:
+        a.start_rec("hold")
+        time.sleep(0.8)
+        a.stop_rec()
+        _wait(lambda: a.state == "idle", "the dictation")
+    if pasted != ["Hello there", "Hello there", "Still works"]:
+        raise RuntimeError(f"pasted {pasted}")
+    return "shown while recording, off when turned off, a failed preview is harmless"
 
 
 def _lock_screen():
@@ -396,6 +446,7 @@ check("clipboard", _clipboard)
 check("text cleanup", _text)
 check("usage stats", _stats)
 check("dictation", _dictate)
+check("live words", _live_words)
 check("lock screen", _lock_screen)
 check("meeting video", _crash_video)
 check("noise", _junk)

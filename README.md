@@ -80,6 +80,7 @@ Open **Yap → Settings → Speech model** to choose the speech engine, where to
 - `email_formatting` / `email_apps` — email layout on or off, and where it applies: a program (`"outlook.exe"`) or a word in the window title (`"Gmail"`, which covers Gmail in any browser)
 - `check_for_updates` — look for new releases on GitHub (also in Settings)
 - `overlay_style` — speaking visual: `dog`, `bars`, `wave`, `orb`, or `dots` (also in Settings)
+- `live_words` — show the words above the visual while you talk (also in Settings); the pasted text is transcribed again from the whole recording, so it can differ slightly
 - `polish` — optional AI rewrite (grammar, self-corrections, tone) using a free local LLM through [Ollama](https://ollama.com): install it, `ollama pull llama3.2:3b`, set `"enabled": true`
 
 History of every dictation is in `data/history.jsonl`. **Settings → Keep dictation history** deletes old entries automatically (`history_days`: `0` keeps everything, `-1` saves nothing), and **Clear** empties it.

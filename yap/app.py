@@ -17,6 +17,9 @@ from .meetings import MeetingCapture
 from .window import Window
 
 
+LIVE_SECONDS = 12  # live words re-read this much audio each time: about two lines of speech
+
+
 def _norm(name):
     name = (name or "").lower()
     for p in ("left ", "right "):
@@ -101,6 +104,26 @@ class App:
         self.overlay.show("listening", "Listening..." if mode == "hold" else "Listening (hands-free)")
         self._tray_status()
         self._beep(880)
+        if self.cfg["live_words"]:
+            threading.Thread(target=self._live_words, args=(self.t0,), daemon=True).start()
+
+    def _live_words(self, started):
+        """Show roughly what has been said so far. The finished dictation is still transcribed whole."""
+        pause = 0.4
+        while True:
+            time.sleep(pause)
+            if self.state != "recording" or self.t0 != started or not self.cfg["live_words"]:
+                return
+            audio, cut = self.recorder.tail(LIVE_SECONDS)
+            t = time.monotonic()
+            try:
+                words = textproc.preview(self.tr.transcribe(audio), self.cfg, cut)
+            except Exception as e:  # noqa: BLE001  # the dictation itself reports and recovers from errors
+                self.log(f"live words stopped: {type(e).__name__}: {e}")
+                return
+            if words and self.state == "recording" and self.t0 == started:
+                self.overlay.live(words)
+            pause = max(0.4, 2 * (time.monotonic() - t))  # leave a slow CPU mostly free
 
     def stop_rec(self, discard=False, via=None):
         if self.state != "recording":
@@ -419,6 +442,10 @@ class App:
         self.cfg["learn_hand_fixes"] = bool(on)
         if not on:
             self.edit_watch += 1  # stop watching the last dictation now
+
+    def set_live_words(self, on):
+        config.save_updates(live_words=bool(on))
+        self.cfg["live_words"] = bool(on)
 
     def set_overlay_style(self, style):
         """Save the speaking visual and switch the pill to it now, with a short preview when idle."""

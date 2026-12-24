@@ -1200,6 +1200,10 @@ class Window:
         self._setting_row(card, "Speaking visual", "The pill shown near the bottom of your screen.",
                           self._overlay_style_control)
         self._divider(card)
+        self.live_var = tk.BooleanVar(self.root, value=self.app.cfg["live_words"])
+        self._setting_row(card, "Live words", "Show what you're saying above the visual while you talk.",
+                          lambda parent: Switch(parent, self.live_var, self._set_live_words))
+        self._divider(card)
         self.email_var = tk.BooleanVar(self.root, value=self.app.cfg["email_formatting"])
         self._setting_row(card, "Format emails", "In Outlook, Gmail and other mail apps, put the greeting "
                                                  "and sign-off on their own lines.",
@@ -1597,6 +1601,13 @@ class Window:
         if name.startswith("left ") or name.startswith("right "):
             name = name.split(" ", 1)[1]
         return {"win": "windows", "escape": "esc"}.get(name, name)
+
+    def _set_live_words(self, on):
+        try:
+            self.app.set_live_words(on)
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("Could not save setting", str(exc), parent=self.root)
+            self.live_var.set(self.app.cfg["live_words"])
 
     def _set_email_formatting(self, on):
         try:
