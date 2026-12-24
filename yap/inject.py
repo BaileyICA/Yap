@@ -3,7 +3,7 @@ import time
 import keyboard
 import pyperclip
 
-from . import clipboard
+from . import clipboard, inputwatch
 
 _MODIFIERS = ("ctrl", "alt", "shift", "windows")
 
@@ -16,11 +16,8 @@ def wait_for_modifiers_release(timeout=2.0):
     """
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            if not any(keyboard.is_pressed(m) for m in _MODIFIERS):
-                return True
-        except Exception:  # noqa: BLE001
-            return False
+        if not any(inputwatch.held(m) for m in _MODIFIERS):
+            return True
         time.sleep(0.02)
     return False
 

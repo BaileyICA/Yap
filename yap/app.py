@@ -45,6 +45,7 @@ class App:
         self.toggle = _combo(self.cfg["toggle_hotkey"])
         self.cancel = _combo(self.cfg["cancel_key"])
         self.down = set()
+        self.last_down = 0.0  # when a key last went down
         self.state = "loading"  # loading | idle | recording | busy
         self.mode = None        # hold | toggle
         self.t0 = 0.0
@@ -55,6 +56,7 @@ class App:
         self.last_tap = 0.0
         self.enabled = True
         self.jobs = queue.Queue()
+        self.state_lock = threading.Lock()  # held while moving in or out of "busy" or "recording"
         self.tray = None
         self.window = None
         self.key_capture_callback = None
@@ -84,7 +86,7 @@ class App:
 
     # ---- recording control (called from keyboard hook thread; keep it fast) ----
     def start_rec(self, mode, via="hold"):
-        if self.state != "idle" or not self.enabled:
+        if self.state not in ("idle", "busy") or not self.enabled:
             return
         self.rec_allowance = _typing_keys(self.hold if via == "hold" else self.toggle)
         try:
@@ -92,9 +94,10 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.overlay.show("info", "No microphone")
             self.log(f"mic error: {e}")
-            threading.Timer(1.5, self.overlay.hide).start()
+            self._hide_soon(1.5)
             return
-        self.state, self.mode, self.t0 = "recording", mode, time.time()
+        with self.state_lock:
+            self.state, self.mode, self.t0 = "recording", mode, time.time()
         self.overlay.show("listening", "Listening..." if mode == "hold" else "Listening (hands-free)")
         self._tray_status()
         self._beep(880)
@@ -110,16 +113,28 @@ class App:
             self.log(f"mic error: {e}")
             audio, discard = None, True
         self.mode = None
-        if discard or len(audio) / SAMPLE_RATE < self.cfg["min_recording_seconds"]:
-            self.state = "idle"
-            self.overlay.hide()
-            self._tray_status()
-            return
-        self.state = "busy"
+        keep = not discard and len(audio) / SAMPLE_RATE >= self.cfg["min_recording_seconds"]
+        with self.state_lock:
+            if keep:
+                self.jobs.put((audio, self.rec_allowance))
+            # An earlier dictation can still be in progress when this one is thrown away.
+            self.state = "busy" if self.jobs.unfinished_tasks else "idle"
         self._tray_status()
-        self.overlay.show("working", "Transcribing...")
-        self._beep(660)
-        self.jobs.put((audio, self.rec_allowance))
+        if self.state == "busy":
+            self.overlay.show("working", "Transcribing...")
+        else:
+            self.overlay.hide()
+        if keep:
+            self._beep(660)
+
+    def _hide_soon(self, seconds):
+        """Hide the pill after a moment, unless a dictation has started using it."""
+        threading.Timer(seconds, lambda: self.state in ("recording", "busy") or self.overlay.hide()).start()
+
+    def _result(self, kind, text):
+        """Show how a dictation went, unless the next one is already being recorded."""
+        if self.state != "recording":
+            self.overlay.show(kind, text)
 
     def _beep(self, freq):
         if self.cfg["beep"]:
@@ -140,7 +155,7 @@ class App:
         self.swallow_release = False
         self._defuse_win()
         double = self.cfg["double_tap_hands_free"] and now - self.last_tap <= self.cfg["double_tap_window"]
-        if self.state == "idle":
+        if self.state in ("idle", "busy"):
             if double:
                 self.last_tap = 0.0
                 self.swallow_release = True
@@ -172,6 +187,9 @@ class App:
         k = _norm(e.name)
         now = time.time()
         if e.event_type == "down":
+            if now - self.last_down > 1:
+                self._drop_stuck_keys()
+            self.last_down = now
             if k in self.down:
                 return  # auto-repeat
             self.down.add(k)
@@ -192,10 +210,18 @@ class App:
                 self.combo_active = False
                 self._combo_released(now)
 
+    def _drop_stuck_keys(self):
+        """Forget modifiers whose release was never seen, e.g. Win after Win+L locked the screen."""
+        self.down -= {key for key in self.down & inputwatch.MODIFIER_NAMES if not inputwatch.held(key)}
+        if self.combo_active and not self.hold <= self.down:
+            self.combo_active = False
+            if self.state == "recording" and self.mode == "hold":
+                self.stop_rec(discard=True)
+
     def on_toggle(self):
         if self.state == "recording":
             self.stop_rec(via="toggle")
-        elif self.state == "idle":
+        elif self.state in ("idle", "busy"):
             self.start_rec("toggle", via="toggle")
 
     def begin_key_capture(self, callback):
@@ -249,16 +275,20 @@ class App:
         self.model_ready.set()
         if self.state == "loading":
             self.state = "idle"
-        self.overlay.show("done", f"Ready ({self.tr.device.upper()})")
-        threading.Timer(1.5, self.overlay.hide).start()
+        self._result("done", f"Ready ({self.tr.device.upper()})")
+        self._hide_soon(1.5)
         self._tray_status()
         if self.window:
             self.window.update(f"Ready — speech model on {self.tr.device.upper()}")
         while True:
             audio, allowance = self.jobs.get()
             t = time.time()
+            saved = False
             try:
                 raw = self.tr.transcribe(audio)
+                took = time.time() - t
+                while self.state == "recording" and self.mode == "hold":
+                    time.sleep(0.02)  # the next dictation's hotkey is down; Ctrl+V would become Ctrl+Win+V
                 undo, raw = textproc.undo_command(raw)
                 scratched = undo and self._scratch_last(allowance)
                 text = textproc.clean(raw, self.cfg)
@@ -267,26 +297,30 @@ class App:
                 if text:
                     if self.cfg["add_trailing_space"]:
                         text += " "
+                    try:  # before pasting, so the words survive if that fails
+                        history.append(raw, text, self.cfg["history_days"])
+                        saved = self.cfg["history_days"] >= 0
+                    except OSError as e:
+                        self.log(f"history not saved: {e}")
                     insert(text, self.cfg["insert_method"])
                     self._remember(text, allowance)
                     self.edit_watch += 1
                     if self.cfg["learn_hand_fixes"]:
                         threading.Thread(target=self._watch_edits, args=(self.edit_watch, text.rstrip()),
                                          daemon=True).start()
-                    history.append(raw, text, self.cfg["history_days"])
                     try:
                         stats.record(text, len(audio) / SAMPLE_RATE)
                     except OSError as e:
                         self.log(f"stats not saved: {e}")
-                    self.overlay.show("done", "Done")
+                    self._result("done", "Done")
                 elif undo:
-                    self.overlay.show("done" if scratched else "info", "Scratched" if scratched else "Nothing to scratch")
+                    self._result("done" if scratched else "info", "Scratched" if scratched else "Nothing to scratch")
                 else:
-                    self.overlay.show("info", "Nothing heard")
-                self.log(f"{len(audio) / SAMPLE_RATE:.1f}s audio -> {time.time() - t:.2f}s: {text!r}")
+                    self._result("info", "Nothing heard")
+                self.log(f"{len(audio) / SAMPLE_RATE:.1f}s audio -> {took:.2f}s: {len(text.split())} words")
             except Exception as e:  # noqa: BLE001
                 self.log(f"error: {type(e).__name__}: {e}")
-                self.overlay.show("info", "Error (see data/yap.log)")
+                self._result("info", "Not pasted, see History" if saved else "Error (see data/yap.log)")
                 # A dead CUDA context (driver reset, sleep) fails every clip until the model is reloaded.
                 if self.tr.device == "cuda" and "CUDA failure" in str(e):
                     self.log("GPU stopped responding; reloading the speech model")
@@ -294,11 +328,12 @@ class App:
                         self.tr.load()  # retries GPU, falls back to CPU in auto mode
                     except Exception as reload_error:  # noqa: BLE001
                         self.log(f"reload failed: {type(reload_error).__name__}: {reload_error}")
-            time.sleep(0.6)
-            if self.state == "busy":
-                self.state = "idle"
-                self.overlay.hide()
-                self._tray_status()
+            with self.state_lock:
+                self.jobs.task_done()
+                if self.state == "busy" and not self.jobs.unfinished_tasks:
+                    self.state = "idle"
+            self._tray_status()
+            self._hide_soon(0.6)
 
     def _format_for_app(self, text):
         """Shape the text for the app it's going into: emails get greeting and sign-off lines."""
@@ -330,7 +365,7 @@ class App:
         text = self.undo_stack.pop()
         erase(len(text))
         self.undo_seq = inputwatch.seq
-        self.log(f"Scratched {text!r}")
+        self.log(f"Scratched {len(text)} characters")
         return True
 
     def _watch_edits(self, watch, dictated):
@@ -359,7 +394,7 @@ class App:
             if self.window and any(rule["suggested"] or (rule["written"][:1].isupper()
                                                          and rule["written"].lower() not in textproc._COMMON)
                                    for rule in rules):
-                self.log(f"Hand fix spotted: {dictated!r} -> {fixed!r}")
+                self.log(f"Hand fix spotted: {len(rules)} change(s)")
                 self.window.offer_fixes(rules)
                 return
 
@@ -392,7 +427,7 @@ class App:
         self.overlay.set_style(style)
         if self.state == "idle":
             self.overlay.show("done", "Preview")
-            threading.Timer(1.5, lambda: self.state == "idle" and self.overlay.hide()).start()
+            self._hide_soon(1.5)
 
     # ---- updates ----
     def _update_loop(self):

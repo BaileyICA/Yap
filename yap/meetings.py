@@ -159,7 +159,9 @@ class MeetingCapture:
             pass
         try:
             box = self.monitor or monitors()[0]
-            container = av.open(self.screen_path, "w")
+            # Written in playable pieces, so a crash or power cut loses seconds rather than the whole video.
+            container = av.open(self.screen_path, "w",
+                                options={"movflags": "hybrid_fragmented", "flush_packets": "1"})
             try:
                 stream = None
                 origin = time.monotonic()
@@ -177,7 +179,7 @@ class MeetingCapture:
                         stream = container.add_stream("libx264", rate=SCREEN_FPS)
                         stream.width, stream.height, stream.pix_fmt = w, h, "yuv420p"
                         stream.codec_context.time_base = Fraction(1, SCREEN_FPS)
-                        stream.options = {"crf": "30", "preset": "veryfast"}
+                        stream.options = {"crf": "30", "preset": "veryfast", "g": "25"}  # a piece every 5 s
                     if img.size != (stream.width, stream.height):
                         img = img.resize((stream.width, stream.height))
                     frame = av.VideoFrame.from_image(img)

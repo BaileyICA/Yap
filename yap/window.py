@@ -701,17 +701,17 @@ class Window:
         Button(scratch_head, "Clear", lambda: (scratch_box.delete("1.0", "end"), scratch_box.focus_set()),
                "ghost", size=9).pack(side="right", padx=(px(8), 0))
 
-        stats = tk.Frame(page, bg=BG)
-        stats.pack(fill="x", padx=px(36), pady=(px(16), 0))
+        tile_row = tk.Frame(page, bg=BG)
+        tile_row.pack(fill="x", padx=px(36), pady=(px(16), 0))
         meetings = list_meetings()
         tiles = (
-            ("Dictations", str(self._history_count()), GLYPH["keyboard"]),
+            ("Dictations", f"{sum(day[0] for day in stats.load().values()):,}", GLYPH["keyboard"]),
             ("Meetings", str(len(meetings)), GLYPH["Meetings"]),
             ("Speech model", "Parakeet" if self.app.cfg["engine"] == "parakeet" else self.app.cfg["gpu_model"],
              GLYPH["chip"]),
         )
         for index, (name, value, glyph) in enumerate(tiles):
-            tile = Card(stats, radius=14, pad=(18, 16))
+            tile = Card(tile_row, radius=14, pad=(18, 16))
             tile.pack(side="left", fill="x", expand=True,
                       padx=(0 if index == 0 else px(8), 0 if index == len(tiles) - 1 else px(8)))
             top = tk.Frame(tile.body, bg=CARD)
@@ -800,13 +800,6 @@ class Window:
         canvas.create_text(x, y + px(58), anchor="nw", fill="#b9bdd6", font=font(10), width=width - 2 * x,
                            text=f"Words land in whatever app has focus. Double-tap for hands-free "
                                 f"(or {toggle}), Esc cancels.")
-
-    def _history_count(self):
-        try:
-            with open(config.HISTORY_PATH, encoding="utf-8") as f:
-                return sum(1 for line in f if line.strip())
-        except OSError:
-            return 0
 
     def _meeting_row(self, parent, item, command, selected=False):
         base = ACCENT_SOFT if selected else parent.cget("bg")
@@ -1310,7 +1303,7 @@ class Window:
         body = tk.Frame(dialog, bg=CARD, padx=px(24), pady=px(20))
         body.pack(fill="both", expand=True)
         self._label(body, "What's new in Yap", 12, bold=True, display=True).pack(anchor="w")
-        for version, notes in changelog.CHANGES:
+        for version, notes in changelog.CHANGES[:4]:  # more would run off a small screen
             self._label(body, f"v{version}", 10, ACCENT if version == updater.__version__ else TEXT,
                         bold=True).pack(anchor="w", pady=(px(14), px(2)))
             for note in notes:

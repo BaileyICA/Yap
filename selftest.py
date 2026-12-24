@@ -2,9 +2,14 @@
 
 Run with:  .venv\\Scripts\\python selftest.py
 """
+import contextlib
 import os
 import sys
+import tempfile
+import threading
 import time
+from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -61,8 +66,17 @@ def _clipboard():
 
 
 def _text():
-    cfg = config.load()
+    cfg = {**config.load(), "replacements": {"open ai": "OpenAI", "e g": "e.g."}, "snippets": {"my sign off": "Cheers,\nBo"}}
     cases = [
+        ("I use open ai. It is good, open ai, yes", "I use OpenAI. It is good, OpenAI, yes"),
+        ("bring food, e g. fruit", "Bring food, e.g. fruit"),
+        ("my sign off.", "Cheers,\nBo"),
+        ("a 25 mm bolt and a 100 Ah battery, um, in the ER", "A 25 mm bolt and a 100 Ah battery, in the ER"),
+        ("ten mm wide, mm, I think, ah, yes", "10 mm wide, I think, yes"),
+        ("add a new line to the table", "Add a new line to the table"),
+        ("there is one new line item on the next line of the quote", "There is one new line item on the next line of the quote"),
+        ("show a list of the drives, motors and sensors", "Show a list of the drives, motors and sensors"),
+        ("shopping list of eggs, milk and bread", "Shopping list:\n- Eggs\n- Milk\n- Bread"),
         ("um so, uh, hello there", "So, hello there"),
         ("meet tuesday, scratch that, meet friday", "Meet friday"),
         ("Hi. Meet Tuesday. Scratch that. Meet Friday.", "Hi. Meet Friday."),
@@ -101,6 +115,8 @@ def _text():
         ("Ask cloud about it.", "Ask Claude about it. And more", "Ask Claude about it. And more"),
         ("Hi. Ask cloud about it.", "Hello. Ask Claude about it.", None),  # edit reaches outside it
         ("Hi there", "Hi there!", None),  # dictation not in the field
+        ("Ask cloud about it.", "Meeting minutes for the project team. " * 20, None),  # the page changed, not a fix
+        ("Ask cloud about it.", "Sorry, wrong window entirely", None),
     ]
     for before, after, want in edits:
         got = textproc.edited_dictation(before, after, said)
@@ -129,7 +145,234 @@ def _stats():
     wpm = stats.speaking_wpm(days)
     if wpm != 150 or stats.minutes_saved(150, wpm) != 2.75:
         raise RuntimeError(f"speaking {wpm} wpm, saved {stats.minutes_saved(150, wpm)} min")
-    return "daily and weekly totals, speaking speed, time saved"
+    with _sandbox():
+        with open(stats.PATH, "w", encoding="utf-8") as f:
+            f.write('{"2026-10-12": [50, 900, 300, 900]}')
+        def locked(path, mode="r", **kwargs):
+            if mode == "r":
+                raise PermissionError("locked")
+            return open(path, mode, **kwargs)
+
+        with mock.patch.object(stats, "open", locked, create=True):
+            if stats.load() != {}:
+                raise RuntimeError("a locked stats file should show as empty")
+            with contextlib.suppress(OSError):
+                stats.record("hello there", 2)
+        if stats.load().get("2026-10-12") != [50, 900, 300, 900]:
+            raise RuntimeError(f"a locked stats file was overwritten: {stats.load()}")
+        with open(stats.PATH, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        stats.record("hello there", 2)
+        if not os.path.exists(stats.PATH + ".bad"):
+            raise RuntimeError("a damaged stats file was overwritten without a copy")
+    return "daily and weekly totals, speaking speed, time saved, locked and damaged files"
+
+
+@contextlib.contextmanager
+def _sandbox():
+    """Point Yap's settings, history, stats and log at a temporary folder."""
+    from yap import stats
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        paths = {name: os.path.join(folder, file) for name, file in (
+            ("CONFIG_PATH", "config.json"), ("HISTORY_PATH", "history.jsonl"), ("LOG_PATH", "yap.log"))}
+        with mock.patch.multiple(config, DATA_DIR=folder, **paths), \
+                mock.patch.object(stats, "PATH", os.path.join(folder, "stats.json")):
+            yield folder
+
+
+class _Pill:
+    """Stands in for the overlay and remembers what it was told to show."""
+
+    def __init__(self, _style=None):
+        self.shown = None
+
+    def show(self, _kind, text):
+        self.shown = text
+
+    def hide(self):
+        self.shown = None
+
+    def level(self, _value):
+        pass
+
+
+@contextlib.contextmanager
+def _dictation(transcribe, insert):
+    """A real App with a pretend mic, speech model, pill and paste, and its worker running."""
+    from yap import app
+
+    with _sandbox(), mock.patch.object(app, "Overlay", _Pill), mock.patch.object(app, "insert", insert), \
+            mock.patch.object(app.keyboard, "send"):
+        a = app.App()
+        a.cfg.update(learn_hand_fixes=False, email_formatting=False)
+        a.recorder = SimpleNamespace(start=lambda: None, stop=lambda: np.zeros(16000, dtype=np.float32))
+        a.tr = SimpleNamespace(load=lambda: None, device="cpu", transcribe=transcribe)
+        threading.Thread(target=a.worker, daemon=True).start()
+        _wait(lambda: a.state == "idle", "the model to load")
+        yield a
+
+
+def _wait(ready, what):
+    deadline = time.monotonic() + 5
+    while not ready():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"timed out waiting for {what}")
+        time.sleep(0.01)
+
+
+def _press(a, *names):
+    for name in names:
+        a.on_key(SimpleNamespace(name=name, event_type="down"))
+
+
+def _release(a, *names):
+    for name in names:
+        a.on_key(SimpleNamespace(name=name, event_type="up"))
+
+
+def _dictate():
+    """Paste failures, privacy of the log, and dictating again before the last one is finished."""
+    from yap import history
+
+    def held_clipboard(*_):
+        raise RuntimeError("clipboard is held by another app")
+
+    with _dictation(lambda _audio: "a long thought", held_clipboard) as a:
+        a.start_rec("hold")
+        a.stop_rec()
+        _wait(lambda: a.state == "idle", "the failed paste")
+        if [item["text"] for item in history.recent()] != ["A long thought"]:
+            raise RuntimeError(f"a dictation that couldn't be pasted was lost: {history.recent()}")
+
+    pasted, transcribing = [], threading.Event()
+
+    def slow(_audio):
+        transcribing.wait(5)
+        return "secret words"
+
+    with _dictation(slow, lambda text, _method: pasted.append(text)) as a:
+        _press(a, "ctrl", "windows")  # straight after "Ready", whose timer must not hide the pill
+        time.sleep(1.7)
+        if a.overlay.shown != "Listening...":
+            raise RuntimeError(f"pill showed {a.overlay.shown!r} while recording")
+        _release(a, "ctrl", "windows")
+        if a.state != "busy":
+            raise RuntimeError(f"expected busy, got {a.state}")
+        _press(a, "ctrl", "windows")  # the next dictation starts before the first is transcribed
+        if a.state != "recording":
+            raise RuntimeError("a dictation started while transcribing was ignored")
+        transcribing.set()
+        time.sleep(0.5)
+        if pasted or a.overlay.shown != "Listening...":
+            raise RuntimeError(f"pasted {pasted} with the hotkey still held; pill {a.overlay.shown!r}")
+        _release(a, "ctrl", "windows")
+        _wait(lambda: len(pasted) == 2 and a.state == "idle", "both dictations")
+        transcribing.clear()
+        _press(a, "ctrl", "windows")
+        time.sleep(0.4)
+        _release(a, "ctrl", "windows")
+        _press(a, "ctrl", "windows")
+        _press(a, "esc")  # cancelling the second must not strand the first
+        _release(a, "esc", "ctrl", "windows")
+        if a.state != "busy":
+            raise RuntimeError(f"cancelling the next dictation left state {a.state} with one still transcribing")
+        transcribing.set()
+        _wait(lambda: len(pasted) == 3 and a.state == "idle", "the dictation before the cancelled one")
+        _wait(lambda: a.overlay.shown is None, "the pill to hide")
+
+        with open(config.LOG_PATH, encoding="utf-8") as f:
+            if "secret" in f.read().lower():
+                raise RuntimeError("the log contains dictated words")
+        with open(config.LOG_PATH, "a", encoding="utf-8") as f:  # as written by 1.9.2 and earlier
+            f.write("2026-01-01 10:00:00 1.0s audio -> 0.5s: 'secret words'\n"
+                    "2026-01-01 10:00:01 Hand fix spotted: 'secret' -> 'words'\n"
+                    "2026-01-01 10:00:02 Scratched 'secret words'\n2026-01-01 10:00:03 Model ready\n")
+        history.clear()
+        with open(config.LOG_PATH, encoding="utf-8") as f:
+            log = f.read()
+        if "secret" in log or "10:00:03 Model ready" not in log:
+            raise RuntimeError(f"clearing history left the log as {log!r}")
+    return "failed paste kept, back-to-back dictations, cancel, pill, private log"
+
+
+def _lock_screen():
+    """Win+L hides the key releases from Yap; Ctrl on its own must not start a recording afterwards."""
+    from yap import app, inject, inputwatch
+
+    clock, held = [1000.0], set()
+    fake_time = SimpleNamespace(time=lambda: clock[0], strftime=time.strftime, sleep=time.sleep,
+                                monotonic=time.monotonic)
+    with _dictation(lambda _audio: "", lambda *_: None) as a, mock.patch.object(app, "time", fake_time), \
+            mock.patch.object(inputwatch, "held", held.__contains__, create=True):
+        _press(a, "left windows", "l")
+        clock[0] += 60
+        _press(a, "ctrl")
+        if a.state != "idle":
+            raise RuntimeError("Ctrl alone started a recording after Win+L")
+        _release(a, "ctrl")
+        held.add("ctrl")
+        _press(a, "ctrl")
+        clock[0] += 60  # a key that really is still down still counts
+        _press(a, "windows")
+        if a.state != "recording":
+            raise RuntimeError("holding Ctrl for a while, then Win, did not record")
+        held.clear()  # locked mid-dictation: neither release is seen
+        clock[0] += 60
+        _press(a, "a")
+        if a.state != "idle":
+            raise RuntimeError(f"still {a.state} after the screen was locked mid-dictation")
+        with mock.patch.object(inject.keyboard, "is_pressed", return_value=True):
+            if not inject.wait_for_modifiers_release(timeout=0.1):
+                raise RuntimeError("pasting waits for a key that isn't down")
+    return "stuck Win key ignored, real holds kept"
+
+
+def _crash_video():
+    """A copy of screen.mp4 taken mid-recording is what a crash would leave; it must play."""
+    import av
+    from PIL import Image
+
+    from yap import meetings
+
+    def noise(**_):
+        return Image.fromarray(np.random.default_rng().integers(0, 255, (240, 320, 3), dtype=np.uint8))
+
+    def frames(path):
+        with av.open(path) as video:
+            return sum(1 for _ in video.decode(video=0))
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, \
+            mock.patch.object(meetings, "MEETINGS_DIR", folder), mock.patch.object(meetings, "SCREEN_FPS", 50), \
+            mock.patch.object(meetings.ImageGrab, "grab", noise):
+        capture = meetings.MeetingCapture("Test", monitor=(0, 0, 320, 240))
+        t = threading.Thread(target=capture._record_screen, daemon=True)
+        t.start()
+        time.sleep(3)
+        with open(capture.screen_path, "rb") as f:
+            partial = f.read()
+        capture._stop.set()
+        t.join(10)
+        if capture._screen_error:
+            raise RuntimeError(capture._screen_error)
+        crashed = os.path.join(folder, "crashed.mp4")
+        with open(crashed, "wb") as f:
+            f.write(partial)
+        whole = frames(capture.screen_path)
+        saved = frames(crashed)
+        if not 0 < saved <= whole:
+            raise RuntimeError(f"{saved} of {whole} frames survive a crash")
+    return f"{saved} of {whole} frames survive a crash"
+
+
+def _junk():
+    from yap.transcribe import Transcriber
+
+    tr = Transcriber(config.DEFAULTS)
+    tr.model = SimpleNamespace(recognize=lambda _audio: "-.")
+    if out := tr.transcribe(np.zeros(16000, dtype=np.float32)):
+        raise RuntimeError(f"punctuation on its own was typed: {out!r}")
+    return "punctuation-only result dropped"
 
 
 def _model():
@@ -152,6 +395,10 @@ check("microphone", _mic)
 check("clipboard", _clipboard)
 check("text cleanup", _text)
 check("usage stats", _stats)
+check("dictation", _dictate)
+check("lock screen", _lock_screen)
+check("meeting video", _crash_video)
+check("noise", _junk)
 check("speech model", _model)
 
 print()

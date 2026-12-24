@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import glob
 import threading
@@ -77,8 +78,8 @@ class Transcriber:
             text = " ".join(s.text.strip() for s in self._parakeet_vad().recognize(audio)).strip()
         else:
             text = self.model.recognize(audio).strip()
-        if len(audio) < 16000 * 2 and text.lower() in _HALLUCINATIONS:
-            return ""
+        if not re.search(r"\w", text) or (len(audio) < 16000 * 2 and text.lower() in _HALLUCINATIONS):
+            return ""  # a breath or click can come back as "-."
         return text
 
     def words(self, audio):

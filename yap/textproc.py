@@ -3,13 +3,16 @@ import json
 import re
 import urllib.request
 
-_FILLERS = re.compile(r"\b(?:u+m+|u+h+|e+r+m*|a+h+m*|h+m+|m+h*m+)\b,?\s*", re.IGNORECASE)
+_FILLERS = re.compile(r"\b(u+m+|u+h+|e+r+m*|a+h+m*|h+m+|m+h*m+)\b,?\s*", re.IGNORECASE)
 # The cue must open its sentence or follow a comma, and end its clause: "strike that deal" is prose.
 _SCRATCH = re.compile(r"(?:^|(?<=[.!?\n]))(\s*)(?:[^.!?\n]*?[,;]\s*|[^.!?\n]*[.!?]\s*)?\b(?:scratch|strike) that\b(?=[.,!?;]|\s*$)[.,!?]?\s*",
                       re.IGNORECASE)
+# "Add a new line to the table" and "a new line item" are prose, not commands.
+_NOT_NAMED = "".join(rf"(?<!\b{w}\s)" for w in ("a", "the", "each", "every", "another", "per", "my", "our", "your"))
 _COMMANDS = [
-    (re.compile(r"[,.]?\s*\bnew paragraph\b[.,]?\s*", re.IGNORECASE), "\n\n"),
-    (re.compile(r"[,.]?\s*\b(?:new line|newline|next line)\b[.,]?\s*", re.IGNORECASE), "\n"),
+    (re.compile(r"[,.]?\s*" + _NOT_NAMED + r"\bnew paragraph\b[.,]?\s*", re.IGNORECASE), "\n\n"),
+    (re.compile(r"[,.]?\s*" + _NOT_NAMED + r"\b(?:new line|newline|next line)\b(?!\s+(?:items?|of)\b)[.,]?\s*",
+                re.IGNORECASE), "\n"),
 ]
 
 # A dictation that opens with this removes the previous dictation: "Scratch that." / "Scratch that, meet Friday."
@@ -34,7 +37,7 @@ _CORRECTION = re.compile(
 _BOUNDARY = re.compile(r"[,;:.!?\n]")
 _SENTENCE_END = re.compile(r"[.!?\n]")
 _LIST_NAME = r"(?:\b(to[- ]?do|[a-z]+)\s+)?\blist\b"
-_NOT_A_NAME = {"a", "an", "the", "my", "our", "your", "this", "that", "new", "same", "whole", "of", "to", "on"}
+_NOT_A_NAME = {"a", "an", "the", "my", "our", "your", "this", "that", "new", "same", "whole", "full", "complete", "of", "to", "on"}
 # "grocery list, could you add apples, ..." / "shopping list: eggs, ..."
 _LIST_FIRST = re.compile(
     _LIST_NAME + r"[\s,:;-]*(?:(?:(?:could|can|would|will)\s+you|please|and|i\s+need\s+to|we\s+need\s+to|let'?s)\s+)*"
@@ -104,6 +107,8 @@ def _split_items(body):
 def format_list(text):
     """Turn a spoken list ("grocery list, add apples, bananas and milk") into bullet points."""
     for m in _LIST_FIRST.finditer(text):
+        if _list_title(m.group(1)) == "List" and re.search(r"\bof[\s,:]*$", m.group(), re.IGNORECASE):
+            continue  # "show a list of the drives, motors and sensors" asks for one, it isn't one
         end = _SENTENCE_END.search(text, m.end())
         end = end.start() if end else len(text)
         items = _split_items(text[m.end():end])
@@ -127,12 +132,14 @@ def _join_list(text, start, end, title, items):
 
 
 def _phrase_regex(phrase):
-    return re.compile(r"(?<!\w)" + r"[\s,.-]*".join(map(re.escape, phrase.split())) + r"(?!\w)[.,!?]?", re.IGNORECASE)
+    return re.compile(r"(?<!\w)" + r"[\s,.-]*".join(map(re.escape, phrase.split())) + r"(?!\w)([.,!?]?)", re.IGNORECASE)
 
 
-def apply_map(text, mapping):
+def apply_map(text, mapping, keep_punctuation=False):
+    """Swap each phrase for its replacement; punctuation right after it is dropped unless kept."""
     for phrase, repl in mapping.items():
-        text = _phrase_regex(phrase).sub(lambda _m, r=repl: r, text)
+        text = _phrase_regex(phrase).sub(
+            lambda m, r=repl: r + m[1] if keep_punctuation and not r.endswith(m[1]) else r, text)
     return text
 
 
@@ -228,7 +235,7 @@ def apply_vocabulary(text, vocabulary):
 
 def fix_words(text, cfg):
     """The user's dictionary: explicit replacements first, then vocabulary spellings."""
-    text = apply_map(text, cfg["replacements"])
+    text = apply_map(text, cfg["replacements"], keep_punctuation=True)
     return apply_vocabulary(text, cfg["vocabulary"])
 
 
@@ -260,7 +267,8 @@ def learn_corrections(before, after):
 def edited_dictation(before, after, dictated):
     """The user's version of `dictated`, from a field that read `before` just after the paste and `after` now.
 
-    None if the dictation isn't in `before` or the edit reaches outside it (they changed something else).
+    None if the dictation isn't in `before`, the edit reaches outside it (they changed something else),
+    or too little of the dictation is left for it to be a fix (the app now shows something else).
     """
     start = before.rfind(dictated)
     if start < 0 or before == after:
@@ -275,7 +283,14 @@ def edited_dictation(before, after, dictated):
         same_end += 1
     if same_start < start or len(before) - same_end > end:
         return None
-    return after[start:len(after) - (len(before) - end)]
+    fixed = after[start:len(after) - (len(before) - end)]
+    old, new = dictated.split(), fixed.split()
+    if len(new) > 2 * len(old) + 20:
+        return None
+    if len(old) <= 5:
+        old, new = dictated, fixed  # one fixed word is most of a short dictation, so compare letters
+    kept = sum(m.size for m in difflib.SequenceMatcher(None, old, new, autojunk=False).get_matching_blocks())
+    return fixed if 2 * kept >= len(old) else None
 
 
 # ---- spoken numbers -> digits ("four and a half percent" -> "4.5%") ----
@@ -438,10 +453,23 @@ def format_numbers(text):
     return "".join(out) + text[pos:]
 
 
+def _drop_filler(m):
+    """Remove an "um", but not "25 mm", "100 Ah" or "the ER"."""
+    word, before = m.group(1), m.string[:m.start()].rstrip()
+    if word.isupper():
+        return m.group()
+    if before and before[-1] not in ".,;:!?-":
+        last = re.split(r"[\s-]", before)[-1].lower()
+        number = last[-1:].isdigit() or last in _UNITS or last in _TENS or last in _SCALES or last == "hundred"
+        if word.lower() == "mm" or (word.lower() == "ah" and number):
+            return m.group()
+    return ""
+
+
 def clean(text, cfg):
     text = _SCRATCH.sub(r"\1", text)
     if cfg["remove_fillers"]:
-        text = _FILLERS.sub("", text)
+        text = _FILLERS.sub(_drop_filler, text)
     text = fix_words(text, cfg)
     text = apply_map(text, cfg["snippets"])
     if cfg["numbers_as_digits"]:

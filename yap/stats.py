@@ -32,17 +32,22 @@ def record(text, seconds):
 def load():
     """{"YYYY-MM-DD": [dictations, words, seconds recorded, words in those timed dictations]}."""
     with lock:
-        return _load()
+        try:
+            return _load()
+        except OSError:
+            return {}
 
 
 def _load():
+    """Raises OSError if the file can't be read right now, so record() never saves over totals it didn't see."""
     try:
         with open(PATH, encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         return _from_history()  # first run after upgrading: seed from whatever history is still on disk
-    except (OSError, ValueError):
-        return {}
+    except ValueError:
+        os.replace(PATH, PATH + ".bad")  # damaged: keep it, and count again from history
+        return _from_history()
 
 
 def _from_history():

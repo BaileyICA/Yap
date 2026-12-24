@@ -1,6 +1,7 @@
 """Dictation history (data/history.jsonl): append, read the newest entries, and prune by age."""
 import json
 import os
+import re
 import threading
 import time
 
@@ -11,6 +12,8 @@ lock = threading.Lock()
 KEEP = {"Forever": 0, "1 year": 365, "90 days": 90, "30 days": 30, "7 days": 7, "Don't save": -1}
 _STAMP = "%Y-%m-%d %H:%M:%S"
 _last_prune = 0.0
+# Log lines from 1.9.2 and earlier that quote what was dictated.
+_LOGGED_TEXT = re.compile(r"\S+ \S+ (?:[\d.]+s audio -> [\d.]+s: |Hand fix spotted: |Scratched )['\"]")
 
 
 def append(raw, text, days):
@@ -75,6 +78,18 @@ def _stamp(line):
         return ""
 
 
+def _scrub_log():
+    """Take dictated words that older versions logged out of yap.log."""
+    try:
+        with open(config.LOG_PATH, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        kept = [line for line in lines if not _LOGGED_TEXT.match(line)]
+        if len(kept) < len(lines):
+            _write(kept, config.LOG_PATH)
+    except OSError:
+        pass  # in use right now; the next prune tries again
+
+
 def prune(days):
     """Drop entries older than `days` (all of them when days < 0). Returns how many were removed."""
     global _last_prune
@@ -83,6 +98,7 @@ def prune(days):
         return 0
     if days < 0:
         return clear()
+    _scrub_log()
     cutoff = _cutoff(days)
     with lock:
         try:
@@ -98,6 +114,7 @@ def prune(days):
 
 
 def clear():
+    _scrub_log()
     with lock:
         try:
             with open(config.HISTORY_PATH, encoding="utf-8") as f:
@@ -128,8 +145,9 @@ def rewrite(item, text):
         _write(lines)
 
 
-def _write(lines):
-    temporary = config.HISTORY_PATH + ".tmp"
+def _write(lines, path=None):
+    path = path or config.HISTORY_PATH
+    temporary = path + ".tmp"
     with open(temporary, "w", encoding="utf-8") as f:
         f.writelines(lines)
-    os.replace(temporary, config.HISTORY_PATH)
+    os.replace(temporary, path)

@@ -12,6 +12,8 @@ _user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM
 _user32.CallNextHookEx.restype = _LRESULT
 _user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
 _user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+_user32.GetAsyncKeyState.restype = ctypes.c_short
 
 
 class _KBD(ctypes.Structure):
@@ -29,6 +31,8 @@ _CLICKS = {0x201, 0x204, 0x207, 0x20B}  # left/right/middle/X button down
 # Modifiers and lock keys on their own don't change text or move the caret.
 _MODIFIER_VKS = {0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0x90, 0x91, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
 MODIFIER_NAMES = {"ctrl", "shift", "alt", "alt gr", "windows", "caps lock", "num lock", "scroll lock"}
+
+_HELD_VKS = {"ctrl": (0x11,), "shift": (0x10,), "alt": (0x12,), "alt gr": (0xA5,), "windows": (0x5B, 0x5C)}
 
 seq = 0  # bumps on every real non-modifier key press or mouse click
 _started = False
@@ -67,6 +71,11 @@ def start():
     if not _started:
         _started = True
         threading.Thread(target=_run, daemon=True, name="inputwatch").start()
+
+
+def held(name):
+    """Is this modifier physically down? Key events alone miss releases on the lock screen or in admin windows."""
+    return any(_user32.GetAsyncKeyState(vk) & 0x8000 for vk in _HELD_VKS.get(name, ()))
 
 
 def foreground():
