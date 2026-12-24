@@ -5,6 +5,8 @@ import queue
 import threading
 import time
 import tkinter as tk
+from ctypes import wintypes
+from types import SimpleNamespace
 
 from PIL import Image, ImageTk
 
@@ -69,6 +71,31 @@ GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW = -20, 0x08000000, 0x00000080
 FPS_MS = 25
 
 
+def active_monitor():
+    """(left, top, right, bottom, display scale) of the monitor showing the window in use, in physical pixels."""
+    class Info(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT), ("work", wintypes.RECT),
+                    ("flags", wintypes.DWORD)]
+
+    u = ctypes.WinDLL("user32")  # our own copy, so these types don't affect other modules
+    u.GetForegroundWindow.restype = u.MonitorFromWindow.restype = wintypes.HANDLE
+    u.MonitorFromWindow.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    u.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(Info))
+    u.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    old = u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    try:
+        monitor = wintypes.HANDLE(u.MonitorFromWindow(u.GetForegroundWindow(), 2))  # MONITOR_DEFAULTTONEAREST
+        info = Info(size=ctypes.sizeof(Info))
+        u.GetMonitorInfoW(monitor, ctypes.byref(info))
+        dpi = wintypes.UINT(96)
+        ctypes.WinDLL("shcore").GetDpiForMonitor(monitor, 0, ctypes.byref(dpi), ctypes.byref(wintypes.UINT()))
+    finally:
+        if old:
+            u.SetThreadDpiAwarenessContext(ctypes.c_void_p(old))
+    m = info.monitor
+    return m.left, m.top, m.right, m.bottom, max(1.0, dpi.value / 96)
+
+
 class Overlay:
     """Always-on-top wave pill that never takes focus, so the target app keeps the caret."""
 
@@ -102,25 +129,57 @@ class Overlay:
         except (AttributeError, OSError):
             pass
         root = tk.Tk()
-        S = max(1.0, root.winfo_fpixels("1i") / 96.0)  # 1.5 on a 150% display
+        root.withdraw()
+        pills = {}  # one window per display scale, made the first time a monitor needs it
+        pill = None
+
+        def tick():
+            nonlocal pill
+            try:
+                while True:
+                    cmd, kind, text = self._q.get_nowait()
+                    if cmd == "style":
+                        self.style = kind
+                    elif cmd == "show" and (pill is None or kind == "listening" or not pill.showing()):
+                        *rect, scale = active_monitor()
+                        if scale not in pills:
+                            pills[scale] = self._pill(root, scale)
+                        if pill and pill is not pills[scale]:
+                            pill.run("hide")
+                        pill = pills[scale]
+                        pill.place(*rect)
+                    if pill:
+                        pill.run(cmd, kind, text)
+            except queue.Empty:
+                pass
+            if pill and pill.showing():
+                pill.draw(time.time())
+            root.after(FPS_MS, tick)
+
+        tick()
+        root.mainloop()
+
+    def _pill(self, root, S):
+        """The pill's window at display scale `S` (1.5 on a 150% display), hidden until it is shown."""
+        def font(family, points):
+            return family, -round(points * S * 96 / 72)  # negative = pixels, so it suits this monitor's scale
+
         W, H = int(BASE_W * S), int(BASE_H * S)
-        root.overrideredirect(True)
-        root.attributes("-topmost", True, "-alpha", 0.96, "-transparentcolor", KEY)
-        root.configure(bg=KEY)
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         LW, LH = int(LIVE_W * S), int(LIVE_H * S)
-        root.geometry(f"{LW}x{LH + H}+{(sw - LW) // 2}+{sh - H - LH - int(70 * S)}")
-        words_cv = tk.Canvas(root, width=LW, height=LH, bg=KEY, highlightthickness=0)
+        window = tk.Toplevel(root, bg=KEY)
+        window.withdraw()
+        window.overrideredirect(True)
+        window.attributes("-topmost", True, "-alpha", 0.96, "-transparentcolor", KEY)
+        words_cv = tk.Canvas(window, width=LW, height=LH, bg=KEY, highlightthickness=0)
         words_cv.pack()
-        cv = tk.Canvas(root, width=W, height=H, bg=KEY, highlightthickness=0)
+        cv = tk.Canvas(window, width=W, height=H, bg=KEY, highlightthickness=0)
         cv.pack()
         r = H // 2
         cv.create_oval(0, 0, H, H, fill=BG, outline="")
         cv.create_oval(W - H, 0, W, H, fill=BG, outline="")
         cv.create_rectangle(r, 0, W - r, H, fill=BG, outline="")
-        label = cv.create_text(int(28 * S), r, text="", fill="white", anchor="w", font=("Segoe UI Semibold", 11))
-        caption = cv.create_text(W // 2, H - int(8 * S), text="", fill="#8e8e93", font=("Segoe UI", 7))
-        root.withdraw()
+        label = cv.create_text(int(28 * S), r, text="", fill="white", anchor="w", font=font("Segoe UI Semibold", 11))
+        caption = cv.create_text(W // 2, H - int(8 * S), text="", fill="#8e8e93", font=font("Segoe UI", 7))
 
         st = {"kind": None, "text": "", "amp": 0.0, "t0": time.time(), "last": time.time(), "live_w": 0}
         # The dog: position, strides run, seconds of quiet, distance since the last paw print, and its prints.
@@ -128,7 +187,7 @@ class Overlay:
         sprites = {}
         # Only the selected visual exists; its coordinates are rewritten every frame.
         vis = {"glows": [], "lines": [], "bars": [], "orbs": [], "dots": [], "dog": []}
-        styled = False
+        styled, built = False, None
 
         def build():
             cv.delete("visual")
@@ -150,7 +209,7 @@ class Overlay:
                 vis["dots"] = [cv.create_oval(0, 0, 1, 1, outline="", tags=tag) for _ in range(DOT_COUNT)]
             else:
                 if not sprites:
-                    sprites.update({name: [ImageTk.PhotoImage(frame, master=root) for frame in frames]
+                    sprites.update({name: [ImageTk.PhotoImage(frame, master=window) for frame in frames]
                                     for name, frames in dog_frames(S).items()})
                 vis["dog"] = [cv.create_image(0, 0, anchor="nw", tags=tag)]
                 # Tk can't clip, so the dog runs off the rounded ends under two see-through masks.
@@ -166,7 +225,7 @@ class Overlay:
             # GA_ROOT walks to the real top-level; GetParent can hand back the desktop
             # for a popup window, and styling that would be a bad idea.
             u = ctypes.windll.user32
-            hwnd = u.GetAncestor(root.winfo_id(), 2) or root.winfo_id()
+            hwnd = u.GetAncestor(window.winfo_id(), 2) or window.winfo_id()
             ex = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
             u.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
 
@@ -175,7 +234,7 @@ class Overlay:
             pad, bottom = int(14 * S), LH - int(8 * S)
             words_cv.delete("all")
             item = words_cv.create_text(LW // 2, bottom - int(8 * S), text=text, fill="#e8e8ee", anchor="s",
-                                        width=LW - 2 * pad, font=("Segoe UI", 11))
+                                        width=LW - 2 * pad, font=font("Segoe UI", 11))
             words = text.split()
             while len(words) > 1 and words_cv.bbox(item)[1] < int(6 * S):
                 words = words[1:]
@@ -335,40 +394,32 @@ class Overlay:
                     y = r + half * amp * 0.65 * math.sin(t * 5.5 + i * 0.85)
                     cv.coords(dot, x - radius, y - radius, x + radius, y + radius)
 
-        def tick():
-            nonlocal styled
-            try:
-                while True:
-                    cmd, kind, text = self._q.get_nowait()
-                    if cmd == "hide":
-                        root.withdraw()
-                        clear_live()
-                        st["kind"] = None
-                    elif cmd == "live":
-                        if st["kind"] == "listening":
-                            show_live(kind)
-                    elif cmd == "style":
-                        self.style = kind
-                        build()
-                        if st["kind"]:
-                            showing, st["kind"] = st["kind"], None
-                            apply(showing, st["text"])
-                    else:
-                        apply(kind, text)
-                        root.deiconify()
-                        if not styled:
-                            root.update_idletasks()
-                            style_noactivate()
-                            styled = True
-            except queue.Empty:
-                pass
-            if st["kind"]:
-                draw(time.time())
-            root.after(FPS_MS, tick)
+        def place(left, top, right, bottom):
+            window.geometry(f"{LW}x{LH + H}+{(left + right - LW) // 2}+{bottom - H - LH - int(70 * S)}")
 
-        build()
-        tick()
-        root.mainloop()
+        def run(cmd, kind=None, text=None):
+            nonlocal styled, built
+            if cmd == "hide":
+                window.withdraw()
+                clear_live()
+                st["kind"] = None
+            elif cmd == "live":
+                if st["kind"] == "listening":
+                    show_live(kind)
+            elif cmd == "show" or st["kind"]:  # a new style redraws what is showing
+                if built != self.style:
+                    build()
+                    built = self.style
+                if cmd == "style":
+                    kind, text, st["kind"] = st["kind"], st["text"], None
+                apply(kind, text)
+                window.deiconify()
+                if not styled:
+                    window.update_idletasks()
+                    style_noactivate()
+                    styled = True
+
+        return SimpleNamespace(place=place, run=run, draw=draw, showing=lambda: st["kind"] is not None)
 
 
 WS_EX_LAYERED, WS_EX_TRANSPARENT, WDA_EXCLUDEFROMCAPTURE = 0x00080000, 0x00000020, 0x11

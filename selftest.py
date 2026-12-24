@@ -430,6 +430,57 @@ def _dog():
     return f"{sum(map(len, frames.values()))} frames, all whole"
 
 
+def _shown_pill():
+    """(left, top, right, bottom) of this process's visible pill in physical pixels, or None."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def look(hwnd, _):
+        pid, name, rect = wintypes.DWORD(), ctypes.create_unicode_buffer(50), wintypes.RECT()
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        user32.GetClassNameW(wintypes.HWND(hwnd), name, 50)
+        if pid.value == os.getpid() and name.value == "TkTopLevel" and user32.IsWindowVisible(wintypes.HWND(hwnd)):
+            user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+            found.append((rect.left, rect.top, rect.right, rect.bottom))
+        return True
+
+    user32.EnumWindows(look, 0)
+    if len(found) > 1:
+        raise RuntimeError(f"more than one pill showing: {found}")
+    return found[0] if found else None
+
+
+def _monitors():
+    """The pill opens on the monitor in use, at that monitor's scale. Pretend monitors, off every real screen."""
+    from yap import meetings, overlay
+
+    *rect, scale = overlay.active_monitor()
+    if tuple(rect) not in meetings.monitors() or not 1 <= scale <= 5:
+        raise RuntimeError(f"active monitor {rect} at {scale} isn't one of {meetings.monitors()}")
+
+    small, large = (-20000, -9000, -18080, -7920, 1.0), (-18080, -9000, -14240, -6840, 2.0)
+    now = [small]
+    with mock.patch.object(overlay, "active_monitor", lambda: now[0]):
+        pill = overlay.Overlay("bars")
+        for screen, kind, home in ((small, "listening", small), (large, "working", small),  # stays put mid-dictation
+                                   (large, "listening", large), (small, "listening", small)):
+            now[0] = screen
+            pill.show(kind, "Test")
+            left, _top, right, bottom, k = home
+            width, height = overlay.LIVE_W * k, (overlay.LIVE_H + overlay.BASE_H) * k
+            x, y = (left + right - width) // 2, bottom - height - 70 * k
+            want = tuple(int(v) for v in (x, y, x + width, y + height))
+            _wait(lambda want=want: _shown_pill() == want, f"the pill at {want}; it is at {_shown_pill()}")
+        pill.hide()
+        _wait(lambda: _shown_pill() is None, "the pill to hide")
+    return "follows the monitor in use, at its scale, and stays put mid-dictation"
+
+
 def _junk():
     from yap.transcribe import Transcriber
 
@@ -465,6 +516,7 @@ check("live words", _live_words)
 check("lock screen", _lock_screen)
 check("meeting video", _crash_video)
 check("dog", _dog)
+check("monitors", _monitors)
 check("noise", _junk)
 check("speech model", _model)
 

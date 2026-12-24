@@ -112,4 +112,4 @@ Parakeet runs from `.venv` (or `.venv-parakeet` if present), with models in `mod
 ## Notes
 
 - Some elevated (admin) windows ignore synthetic paste unless Yap is also run as admin.
-- The overlay pill never takes focus, so your cursor stays where it was.
+- The overlay pill never takes focus, so your cursor stays where it was. With several monitors it opens on the one with the window you are typing in.

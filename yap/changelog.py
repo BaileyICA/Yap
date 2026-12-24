@@ -4,6 +4,7 @@ CHANGES = [
     ("1.10.0", [
         "Live words: see what you're saying above the visual while you talk. Turn it off in Settings.",
         "A new dog: a tri-colour border collie that chases a ball while it transcribes and naps when it's quiet.",
+        "With several monitors, the pill opens on the one you're typing on.",
     ]),
     ("1.9.3", [
         "A dictation that can't be pasted is kept in History, and you can start the next one straight away.",
