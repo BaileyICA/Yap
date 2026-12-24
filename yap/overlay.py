@@ -2,10 +2,13 @@ import ctypes
 import gc
 import math
 import queue
-import random
 import threading
 import time
 import tkinter as tk
+
+from PIL import Image, ImageTk
+
+from .branding import RESOURCE_ROOT
 
 BASE_W, BASE_H = 300, 64  # logical pixels; scaled by the display DPI at runtime
 LIVE_W, LIVE_H = 460, 64  # room above the pill for two lines of live words
@@ -32,12 +35,28 @@ SOFT_BARS = {
     "done": ("#0d4a22", "#8affc0"),
     "info": ("#38383f", "#c7c7cf"),
 }
-# Pixel dog: fur, shading, eyes/nose, tongue, and the dirt it digs up while transcribing.
-FUR, SHADE, DARK, TONGUE, DIRT = "#f2e3c6", "#c9a878", "#1b1b22", "#ff7a9a", "#8a6a44"
-# Leg columns (back, back, front, front) for the four frames of the gallop, and the body bob per frame.
-GALLOP = ((2, 3, 12, 13), (4, 5, 11, 12), (6, 7, 9, 10), (5, 6, 10, 11))
-BOB = (0, -1, -1, 0)
-DOG_W = 16  # grid cells wide
+# The dog's animations in assets/dog.png, in sheet order: (frames, seconds per loop). dog.html draws the sheet.
+DOG_ANIMS = {"run": (16, 1.0), "chase": (24, 1.2), "pant": (32, 2.0), "done": (24, 1.5), "puzzled": (32, 3.2),
+             "nap": (40, 4.0)}
+DOG_CELL, DOG_X, DOG_COLS = (110, 64), 40, 16  # logical cell size, where the dog stands in it, cells per row
+DOG_STRIDE = 44  # logical pixels covered by one loop of "run", so the paws don't slide
+NAP_AFTER = 8  # seconds of quiet before it lies down
+
+
+def dog_frames(scale):
+    """{animation: [image, ...]} at this display scale."""
+    size = tuple(round(side * scale) for side in DOG_CELL)
+    with Image.open(RESOURCE_ROOT / "assets" / "dog.png") as sheet:
+        sheet.load()
+        w = sheet.width // DOG_COLS
+        h = w * DOG_CELL[1] // DOG_CELL[0]
+        cells = [(x, y, x + w, y + h) for y in range(0, sheet.height, h) for x in range(0, sheet.width, w)]
+        frames, start = {}, 0
+        for name, (count, _seconds) in DOG_ANIMS.items():
+            # Crop first: resizing straight from the sheet reworks all of it for every frame.
+            frames[name] = [sheet.crop(box).resize(size, Image.Resampling.LANCZOS) for box in cells[start:start + count]]
+            start += count
+        return frames
 
 
 def _lerp_hex(c1, c2, t):
@@ -85,7 +104,6 @@ class Overlay:
         root = tk.Tk()
         S = max(1.0, root.winfo_fpixels("1i") / 96.0)  # 1.5 on a 150% display
         W, H = int(BASE_W * S), int(BASE_H * S)
-        U = 2.5 * S  # one dog pixel
         root.overrideredirect(True)
         root.attributes("-topmost", True, "-alpha", 0.96, "-transparentcolor", KEY)
         root.configure(bg=KEY)
@@ -105,10 +123,11 @@ class Overlay:
         root.withdraw()
 
         st = {"kind": None, "text": "", "amp": 0.0, "t0": time.time(), "last": time.time(), "live_w": 0}
-        # The dog's run: position, gallop clock, distance since the last paw print, and what it left behind.
-        pup = {"x": 0.0, "legs": 0.0, "dist": 0.0, "foot": 0, "prints": [], "dirt": [], "n": 0}
+        # The dog: position, strides run, seconds of quiet, distance since the last paw print, and its prints.
+        pup = {"x": 0.0, "strides": 0.0, "quiet": 0.0, "dist": 0.0, "foot": 0, "prints": [], "n": 0}
+        sprites = {}
         # Only the selected visual exists; its coordinates are rewritten every frame.
-        vis = {"glows": [], "lines": [], "bars": [], "orbs": [], "dots": []}
+        vis = {"glows": [], "lines": [], "bars": [], "orbs": [], "dots": [], "dog": []}
         styled = False
 
         def build():
@@ -130,6 +149,10 @@ class Overlay:
             elif self.style == "dots":
                 vis["dots"] = [cv.create_oval(0, 0, 1, 1, outline="", tags=tag) for _ in range(DOT_COUNT)]
             else:
+                if not sprites:
+                    sprites.update({name: [ImageTk.PhotoImage(frame, master=root) for frame in frames]
+                                    for name, frames in dog_frames(S).items()})
+                vis["dog"] = [cv.create_image(0, 0, anchor="nw", tags=tag)]
                 # Tk can't clip, so the dog runs off the rounded ends under two see-through masks.
                 for cx, a0, a1, step, edge in ((r, 90, 271, 6, 0), (W - r, 90, -91, -6, W)):
                     arc = [(cx + r * math.cos(math.radians(a)), r - r * math.sin(math.radians(a)))
@@ -174,7 +197,7 @@ class Overlay:
             clear_live()
             if kind != st["kind"]:
                 cv.delete("paw")
-                pup.update(x=24 * S, legs=0.0, dist=0.0, prints=[], dirt=[])
+                pup.update(x=45 * S, strides=0.0, quiet=0.0, dist=0.0, prints=[])
             st["kind"], st["text"] = kind, text
             glow_c, main_c = PALETTES.get(kind, PALETTES["info"])
             for i in range(len(vis["glows"])):
@@ -196,55 +219,11 @@ class Overlay:
                 cv.itemconfig(label, text=text, fill=main_c[0])
                 cv.itemconfig(caption, text="")
 
-        def dog(ox, oy, pose, frame, collar, t):
-            def px(gx, gy, w, h, c):
-                cv.create_rectangle(round(ox + gx * U), round(oy + gy * U), round(ox + (gx + w) * U),
-                                    round(oy + (gy + h) * U), fill=c, width=0, tags=("visual", "dog"))
-
-            if pose == "sit":
-                wag = int(t * 10) % 2
-                px(1, 7 if wag else 9, 3, 1, SHADE)
-                px(4, 6, 6, 4, FUR)
-                px(4, 8, 4, 3, FUR)
-                px(5, 10, 4, 1, SHADE)
-                px(9, 7, 1, 4, FUR)
-                px(10, 7, 1, 4, FUR)
-                px(9, 1, 4, 5, FUR)
-                px(13, 3, 2, 2, FUR)
-                px(14, 3, 1, 1, DARK)
-                px(11, 2, 1, 1, DARK)
-                px(9, 1, 1, 3, SHADE)
-                px(9, 5, 4, 1, collar)
-                if int(t * 3) % 2:
-                    px(13, 5, 1, 1, TONGUE)
-                return
-            b = BOB[frame] if pose == "run" else 0
-            legs = GALLOP[frame] if pose == "run" else (4, 5, 11, 12)
-            wag = frame % 2 if pose == "run" else int(t * (9 if pose == "pant" else 5)) % 2
-            px(1, (3 if wag else 5) + b, 2, 1, SHADE)  # tail
-            px(2, 4 + b, 1, 1, SHADE)
-            px(3, 5 + b, 9, 3, FUR)  # body
-            px(4, 7 + b, 7, 1, SHADE)
-            hd = 2 if pose == "dig" else 0  # nose to the ground
-            px(11, 2 + b + hd, 3, 4, FUR)  # head
-            px(14, 4 + b + hd, 2, 2, FUR)
-            px(15, 4 + b + hd, 1, 1, DARK)
-            px(13, 3 + b + hd, 1, 1, DARK)
-            if pose == "run" and frame % 2:
-                px(10, 2 + b, 2, 2, SHADE)  # ear flaps back mid-stride
-            else:
-                px(11, 2 + b + hd, 1, 3, SHADE)
-            px(11, 5 + b + hd, 1, 2, collar)
-            if pose == "pant":
-                px(14, 6 + int(t * 6) % 2, 1, 1, TONGUE)
-            for i, lx in enumerate(legs):
-                top = 8 + b
-                length = 12 - top
-                if pose == "run" and frame in (1, 2) and i >= 2:
-                    length -= 1  # front paws tuck up in the air
-                if pose == "dig" and i >= 2 and (int(t * 10) + i) % 2:
-                    length -= 2
-                px(lx, top, 1, length, SHADE if i < 2 else FUR)
+        def dog(x, name, turns):
+            """Show `name` at `x`, `turns` loops in."""
+            frames = sprites[name]
+            cv.itemconfig(vis["dog"][0], image=frames[int(turns * len(frames)) % len(frames)])
+            cv.coords(vis["dog"][0], round(x - DOG_X * S), 0)
 
         def paw(x, y, color, tag):
             pad = (1.8 * S, 1.5 * S)
@@ -255,9 +234,6 @@ class Overlay:
 
         def draw_dog(kind, amp, t, dt):
             accent = SOFT_BARS.get(kind, SOFT_BARS["info"])[1]
-            ground = 50 * S
-            oy = ground - 12 * U
-            cv.delete("dog")
             alive = []
             for p in pup["prints"]:
                 p["life"] -= dt / 1.3
@@ -269,58 +245,31 @@ class Overlay:
             pup["prints"] = alive
 
             if kind == "listening":
-                # Runs while you talk (faster when louder), and pants in place when you pause,
+                # Runs while you talk (faster when louder) and pants when you pause, then naps if it stays quiet,
                 # though it always finishes trotting back into view first.
-                visible = r * 0.5 <= pup["x"] <= W - r - DOG_W * U
-                if amp > 0.18 or not visible:
+                pup["quiet"] = 0.0 if amp > 0.18 else pup["quiet"] + dt
+                if amp > 0.18 or not 40 * S <= pup["x"] <= W - 50 * S:
                     speed = (25 + max(amp, 0.2) * 150) * S
                     pup["x"] += speed * dt
                     pup["dist"] += speed * dt
-                    pup["legs"] += dt * (5 + amp * 14)
-                    frame = int(pup["legs"]) % 4
+                    pup["strides"] += speed * dt / (DOG_STRIDE * S)
                     if pup["dist"] > 15 * S:
                         pup["dist"] = 0.0
                         pup["foot"] ^= 1
                         pup["n"] += 1
                         tag = f"paw{pup['n']}"
-                        paw(pup["x"] + 4 * U, (53 if pup["foot"] else 59) * S, _lerp_hex(BG, accent, 0.7), tag)
+                        paw(pup["x"] - 14 * S, (58 if pup["foot"] else 61) * S, _lerp_hex(BG, accent, 0.7), tag)
                         pup["prints"].append({"tag": tag, "life": 1.0})
-                    if pup["x"] > W + 10 * S:
-                        pup["x"] = -DOG_W * U - 4 * S
-                    lift = round(amp * 2) if frame in (1, 2) else 0
-                    dog(pup["x"], oy - lift * U / 2, "run", frame, accent, t)
+                    if pup["x"] > W + 45 * S:
+                        pup["x"] = -40 * S
+                    dog(pup["x"], "run", pup["strides"])
                 else:
-                    dog(pup["x"], oy, "pant", 0, accent, t)
-            elif kind == "working":
-                dx = W * 0.62
-                if random.random() < 0.35:
-                    pup["dirt"].append({"x": dx + 10 * U, "y": ground - 2 * S, "vx": -(30 + random.random() * 50) * S,
-                                        "vy": -(30 + random.random() * 40) * S, "life": 1.0})
-                dirt = []
-                for d in pup["dirt"]:
-                    d["life"] -= dt * 1.4
-                    if d["life"] <= 0:
-                        continue
-                    d["x"] += d["vx"] * dt
-                    d["y"] += d["vy"] * dt
-                    d["vy"] += 160 * S * dt
-                    x, y = round(d["x"]), round(d["y"])
-                    cv.create_rectangle(x, y, x + round(2 * S), y + round(2 * S), fill=_lerp_hex(BG, DIRT, d["life"]),
-                                        width=0, tags=("visual", "dog"))
-                    dirt.append(d)
-                pup["dirt"] = dirt
-                cv.create_rectangle(dx + 9 * U, ground, dx + 9 * U + 16 * S, ground + 3 * S, fill="#3a2c1c", width=0,
-                                    tags=("visual", "dog"))
-                dog(dx, oy, "dig", 0, accent, t)
-            elif kind == "done":
-                dx = W * 0.64
-                dog(dx, oy, "sit", 0, accent, t)
-                if int(t * 2) % 2 == 0:  # a blinking pixel checkmark
-                    for a, b in ((0, 0), (1, 1), (2, 2), (3, 1), (4, 0), (5, -1), (6, -2)):
-                        x, y = dx + DOG_W * U + (a * 1.5) * S, (12 + b * 1.5) * S
-                        cv.create_rectangle(x, y, x + 1.6 * S, y + 1.6 * S, fill=accent, width=0, tags=("visual", "dog"))
+                    name = "nap" if pup["quiet"] > NAP_AFTER else "pant"
+                    dog(pup["x"], name, t / DOG_ANIMS[name][1])
             else:
-                dog(W * 0.64, oy, "pant", 0, accent, t)
+                name, x = {"working": ("chase", 0.64), "done": ("done", 0.72)}.get(
+                    kind, ("pant" if st["text"].endswith("...") else "puzzled", 0.74))
+                dog(W * x, name, t / DOG_ANIMS[name][1])
             cv.tag_raise("mask")
 
         def draw(now):

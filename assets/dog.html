@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Yap dog</title>
+<!-- Draws the dog and saves it as assets/dog.png. To change the dog: edit this file, open it in a browser,
+     click Save and replace dog.png. ANIMS must match DOG_ANIMS in yap/overlay.py. -->
+<body style="background:#444;color:#eee;font:14px 'Segoe UI',sans-serif">
+<button id="save">Save dog.png</button>
+<div id="live"></div>
+<script>
+const TAU = Math.PI * 2, CELL_W = 110, CELL_H = 64, ORIGIN_X = 40, GROUND = 55, COLS = 16, SCALE = 3;
+const ANIMS = {run: 16, chase: 24, pant: 32, done: 24, puzzled: 32, nap: 40};
+const FUR = '#383a49', EAR = '#2a2b37', RIM = '#6f7389', FAR = '#96602f', TAN = '#d08a4a', WHITE = '#fffaf0';
+const INK = '#17161d', COLLAR = '#c2b3ff', TAG = '#ffd60a', TONGUE = '#ff7a9a';
+const L = 12.5, LEG = 10, BODY = 11;  // half the body length, leg length, body depth
+
+let c;
+function path(d, fill, rim) {
+  const p = new Path2D(d);
+  if (rim) { c.strokeStyle = RIM; c.lineWidth = 1.3; c.lineJoin = 'round'; c.stroke(p); }
+  c.fillStyle = fill; c.fill(p);
+}
+function limb(x0, y0, x1, y1, x2, y2, w, color) {
+  c.strokeStyle = color; c.lineWidth = w; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(x0, y0); c.quadraticCurveTo(x1, y1, x2, y2); c.stroke();
+}
+function oval(x, y, rx, ry, color, turn = 0) {
+  c.fillStyle = color; c.beginPath(); c.ellipse(x, y, rx, ry, turn, 0, TAU); c.fill();
+}
+function at(x, y, turn, draw) { c.save(); c.translate(x, y); c.rotate(turn); draw(); c.restore(); }
+
+function tail(x, y, wag) {
+  limb(x + 1, y + 1, x - 8, y + 4, x - 12, y - 3 - wag * 5, 6.2, RIM);
+  limb(x + 1, y + 1, x - 8, y + 4, x - 12, y - 3 - wag * 5, 5, FUR);
+  oval(x - 12, y - 4 - wag * 5, 2.9, 3.3, WHITE);
+}
+function collar(x, y, turn) {
+  at(x, y, turn, () => {
+    c.fillStyle = COLLAR; c.beginPath(); c.roundRect(-5.6, -1.4, 11.2, 2.8, 1.4); c.fill();
+    oval(3.4, 2.6, 1.5, 1.5, TAG);
+  });
+}
+function head(x, y, {eye = 'open', tilt = 0, flap = 0, tongue = 0}) {
+  at(x, y, tilt, () => {
+    path('M-7 0C-7-8-4-11.6 0-11.6C5-11.6 7-9 8.2-6.6C9-5 10-5 11-5L15-4.9C17.2-4.9 17.8-3.4 17.4-1.8C16.4 2.4 12.6 4.8 8 5.6C2 7-7 7-7 0Z', FUR, true);
+    path('M6-1.8C9-3.6 12-3 13-1L10 5C7 6 3.4 6.2 1.4 5.6C2 2 3.6-.4 6-1.8Z', TAN);
+    path('M9.8-3.2L15-3C17.6-3 17.4-1.6 17-.6C15.6 3 12 4.8 8.4 5.5C7 3.4 7.2-1.6 9.8-3.2Z', WHITE);
+    path('M2.8-11.2Q7.4-9.4 8.5-6L11.4-4.8L9.4-2.4Q6.6-7 2.8-11.2Z', WHITE);
+    oval(4.2, -7, 1.5, 1, TAN, -.3);
+    if (tongue) {
+      c.fillStyle = TONGUE; c.beginPath(); c.roundRect(10.2, 2.6, 3.6, 4.2 + tongue, 1.8); c.fill();
+      limb(15.4, 1.6, 12, 4, 8, 3, .9, INK);
+    }
+    oval(15.7, -3, 2.2, 1.9, INK);
+    c.strokeStyle = eye === 'open' ? INK : WHITE; c.lineWidth = 1.4; c.lineCap = 'round'; c.beginPath();
+    if (eye === 'happy') { c.arc(4.6, -2.2, 2.1, Math.PI * 1.08, Math.PI * 1.92); c.stroke(); }
+    else if (eye === 'shut') { c.arc(4.6, -4.4, 2.1, Math.PI * .1, Math.PI * .9); c.stroke(); }
+    else { oval(4.8, -3.4, 2.2, 2.4, WHITE); oval(5.2, -3.3, 1.6, 1.9, INK); oval(5.8, -4, .6, .6, WHITE); }
+    at(-1.4, -9, .25 + flap * .22, () => path('M-1.6-.6C-5 3-7.4 7-7 10.6C-6.4 14.6-1.4 14.6.8 11C2.8 8 2.8 2.6 1.6 0Z', EAR, true));
+  });
+}
+
+// Phase 0..1 of one stride. A paw on the ground slides back under the body; it lifts to swing forward again.
+function foot(phase) {
+  const a = phase * TAU;
+  return {x: Math.cos(a) * LEG * .95, y: Math.min(0, Math.sin(a)) * LEG * .55};
+}
+function stand(phase, {bob = 0, wag = 0, ...face}) {
+  const run = phase !== null, top = -(LEG + BODY);
+  const pitch = run ? -Math.sin(phase * TAU) * .08 : 0;  // nose up while the back legs push
+  if (run) bob = -1.6 + Math.cos(phase * TAU * 2) * 1.4;
+  const leg = (x, offset, front, near) => {
+    const f = run ? foot(phase + offset) : {x: front ? 1 : -1, y: 0};
+    const fx = x + f.x, hip = -LEG - 2 + bob + (front ? 1 : -1) * Math.sin(pitch) * L;
+    const kx = (x + fx) / 2 + (front ? 1.6 : -2.6), ky = (hip + f.y) / 2 + (front ? 0 : -1);
+    limb(x, hip, kx, ky, fx, f.y - 1.7, front ? 3.7 : 4.1, near ? TAN : FAR);
+    oval(fx + .8, f.y - 1.5, 2.6, 1.6, near ? WHITE : '#c9c3b6');
+  };
+  leg(-L + 4.5, .12, false, false);
+  leg(L - 2, .62, true, false);
+  at(0, bob, pitch, () => {
+    tail(-L - 1, top + 2.6, wag);
+    limb(L - 1, top + 5, L + 1, top + 1, L + 3.9, top - 4, 10.6, RIM);
+    path(`M${-L - 2} ${top + 5}C${-L - 1} ${top - 1} ${-L + 5} ${top} 0 ${top + .6}C${L - 3} ${top} ${L + 3} ${top - 2} ${L + 4} ${top + 4}`
+      + `C${L + 5} ${-LEG + 2.6} ${L - 3} ${-LEG + 3.4} ${L - 6} ${-LEG + 1.6}Q0 ${-LEG - 1.6} ${-L + 6} ${-LEG + .6}C${-L} ${-LEG + 3} ${-L - 3.6} ${-LEG} ${-L - 2} ${top + 5}Z`, FUR, true);
+    limb(L - 1, top + 5, L + 1, top + 1, L + 3.9, top - 4, 9.4, FUR);
+    path(`M${L + .4} ${top - 1}C${L + 5} ${top + 1} ${L + 5.6} ${top + 8} ${L + 2} ${top + 12.6}C${L - 2} ${top + 14} ${L - 4.6} ${top + 11} ${L - 3.4} ${top + 7}Z`, WHITE);
+    collar(L + 2.6, top - .4, .62);
+    head(L + 5.5, top - 6, face);
+  });
+  leg(-L + 3, 0, false, true);
+  leg(L - .4, .5, true, true);
+  at(0, bob, pitch, () => oval(-L + 2.8, -LEG - 3, 4.4, 5, FUR, .2));  // thigh
+}
+function sit({wag = 0, ...face}) {
+  const s = 13 + LEG * .62;
+  tail(-8, -5, wag);
+  limb(5, -s + 3, 8, -8, 7, -1.7, 3.8, FAR); oval(8.2, -1.4, 2.6, 1.5, '#c9c3b6');
+  path(`M-10-4C-10-12-3 ${-s - 2} 4 ${-s - 4}C11 ${-s - 3} 11-10 7-3C5 0-10 1.4-10-4Z`, FUR, true);
+  path(`M5 ${-s - 2}C10.6 ${-s} 11 ${-s + 7} 8.4-8C6-6 3.4-8 3.6 ${-s + 6}Z`, WHITE);
+  limb(5, -s + 8, 5, -8, 4.4, -1.7, 3.9, TAN); oval(5.6, -1.4, 2.7, 1.5, WHITE);
+  oval(-4, -5.4, 6.4, 5.4, FUR);
+  c.strokeStyle = RIM; c.lineWidth = 1.1; c.beginPath(); c.arc(-3.6, -4.8, 5.6, Math.PI * 1.25, Math.PI * 1.98); c.stroke();
+  oval(.6, -1.5, 3.6, 1.6, WHITE);
+  limb(4, -s, 5, -s - 3, 6.4, -s - 5, 9, FUR);
+  collar(6, -s - 2.4, .3);
+  head(7.6, -s - 8.5, face);
+}
+function nap(u) {
+  const h = BODY + Math.sin(u * TAU * 2) * .6;
+  limb(-L + 1, -3, -L - 8, -1, -L - 9, -2.4, 5, FUR); oval(-L - 10, -2.6, 2.9, 2.4, WHITE);
+  path(`M${-L - 4} 0C${-L - 5} ${-h - 1} ${-L + 6} ${-h - 2} 0 ${-h}C${L} ${-h} ${L + 6} ${-h + 3} ${L + 6} 0Z`, FUR, true);
+  path(`M${L - 3} 0C${L - 4}-6 ${L} ${-h + 1} ${L + 3} ${-h + 3}L${L + 7} 0Z`, WHITE);
+  c.strokeStyle = RIM; c.lineWidth = 1.2; c.beginPath(); c.arc(-L + 4, -3.2, 5.4, Math.PI * 1.2, TAU); c.stroke();
+  limb(L + 2, -1.8, L + 8, -1.8, L + 13, -1.8, 3.6, TAN); oval(L + 15, -1.7, 2.8, 1.7, WHITE);
+  head(L + 5, -7.6, {eye: 'shut', tilt: .06});
+  for (let i = 0; i < 3; i++) {
+    const k = (u * 2 + i / 3) % 1;
+    c.globalAlpha = Math.sin(k * Math.PI); c.fillStyle = COLLAR; c.font = `600 ${7 + k * 6}px "Segoe UI"`;
+    c.fillText('z', L + 18 + k * 13, -17 - k * 20); c.globalAlpha = 1;
+  }
+}
+
+// u runs 0..1 over the whole loop, so every part completes a whole number of cycles.
+const wave = (u, n) => Math.sin(u * n * TAU);
+const DRAW = {
+  run: u => stand(u, {wag: wave(u, 1) * .5, flap: 1.6 - wave(u, 1) * 1.6}),
+  chase(u) {
+    stand(u * 3 % 1, {wag: wave(u, 3) * .5, flap: 1.8 - wave(u, 3) * 1.6, tongue: .6});
+    const y = -3.6 - Math.abs(Math.sin(u * TAU)) * 15, x = L + 35, a = u * TAU * 2;
+    oval(x, y, 3.6, 3.6, '#cfe64a');
+    c.strokeStyle = '#f7ffd0'; c.lineWidth = .9; c.beginPath();
+    c.arc(x + Math.cos(a) * 3, y + Math.sin(a) * 3, 3, a + 2.2, a + 4.1); c.stroke();
+  },
+  pant: u => stand(null, {bob: wave(u, 2) * .4, wag: wave(u, 5) * .9, tongue: 1.2 + wave(u, 4) * .9,
+                          flap: wave(u, 2) * .4, eye: u > .93 ? 'shut' : 'open'}),
+  done(u) {
+    sit({wag: wave(u, 4) * .8 + .4, eye: 'happy', flap: wave(u, 2) * .5, tilt: -.08, tongue: 1});
+    c.strokeStyle = '#8affc0'; c.lineWidth = 2.2; c.lineCap = c.lineJoin = 'round';
+    const k = 1 + wave(u, 1) * .06;
+    at(38, -29, 0, () => { c.scale(k, k); c.beginPath(); c.moveTo(-4, 0); c.lineTo(-1, 3.4); c.lineTo(5.4, -4); c.stroke(); });
+  },
+  puzzled(u) {
+    sit({wag: .1, tilt: -.24 + wave(u, 1) * .12, eye: u > .94 ? 'shut' : 'open'});
+    c.fillStyle = '#c7c7cf'; c.font = '600 13px "Segoe UI"'; c.fillText('?', 33, -28 + wave(u, 1));
+  },
+  nap,
+};
+function cell(ctx, name, i, x, y, scale) {
+  c = ctx;
+  c.save(); c.setTransform(scale, 0, 0, scale, x, y);
+  c.beginPath(); c.rect(0, 0, CELL_W, CELL_H); c.clip();
+  c.translate(ORIGIN_X, GROUND); DRAW[name](i / ANIMS[name]); c.restore();
+}
+function sheet() {
+  const total = Object.values(ANIMS).reduce((a, b) => a + b), s = document.createElement('canvas');
+  s.width = COLS * CELL_W * SCALE; s.height = Math.ceil(total / COLS) * CELL_H * SCALE;
+  let n = 0;
+  for (const name in ANIMS) for (let i = 0; i < ANIMS[name]; i++, n++)
+    cell(s.getContext('2d'), name, i, (n % COLS) * CELL_W * SCALE, Math.floor(n / COLS) * CELL_H * SCALE, SCALE);
+  return s;
+}
+document.getElementById('save').onclick = () => {
+  const a = document.createElement('a'); a.download = 'dog.png'; a.href = sheet().toDataURL(); a.click();
+};
+for (const name in ANIMS) {
+  const v = document.createElement('canvas'); v.width = CELL_W * SCALE; v.height = CELL_H * SCALE;
+  v.style.cssText = 'background:#101015;margin:6px;border-radius:12px'; document.getElementById('live').append(v);
+  setInterval(() => { v.getContext('2d').clearRect(0, 0, v.width, v.height);
+    cell(v.getContext('2d'), name, Math.floor(performance.now() / 50) % ANIMS[name], 0, 0, SCALE); }, 50);
+}
+</script>

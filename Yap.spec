@@ -1,7 +1,7 @@
 # PyInstaller build recipe for the portable Windows application.
 from PyInstaller.utils.hooks import collect_all
 
-datas = [("assets/yap-logo.png", "assets")]
+datas = [("assets/yap-logo.png", "assets"), ("assets/dog.png", "assets")]
 binaries = []
 hiddenimports = ["PIL._tkinter_finder", "sounddevice", "soundcard"]
 

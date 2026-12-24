@@ -415,6 +415,21 @@ def _crash_video():
     return f"{saved} of {whole} frames survive a crash"
 
 
+def _dog():
+    """The sprite sheet holds every frame the pill asks for, each drawn and none cut off by its cell."""
+    from yap import overlay
+
+    frames = overlay.dog_frames(1.5)
+    for name, (count, _seconds) in overlay.DOG_ANIMS.items():
+        if len(frames[name]) != count:
+            raise RuntimeError(f"{name}: {len(frames[name])} frames, expected {count}")
+        for index, frame in enumerate(frames[name]):
+            box = frame.getchannel("A").point(lambda a: 255 * (a > 40)).getbbox()
+            if not box or box[0] == 0 or box[1] == 0 or box[2] == frame.width:
+                raise RuntimeError(f"{name} frame {index} is blank or cut off: {box} in {frame.size}")
+    return f"{sum(map(len, frames.values()))} frames, all whole"
+
+
 def _junk():
     from yap.transcribe import Transcriber
 
@@ -449,6 +464,7 @@ check("dictation", _dictate)
 check("live words", _live_words)
 check("lock screen", _lock_screen)
 check("meeting video", _crash_video)
+check("dog", _dog)
 check("noise", _junk)
 check("speech model", _model)
 
