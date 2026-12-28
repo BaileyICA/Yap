@@ -1,8 +1,10 @@
+import contextlib
 import os
 import re
 import sys
 import glob
 import threading
+import time
 
 import numpy as np
 
@@ -63,6 +65,8 @@ class Transcriber:
         self._retired = []
 
     def load(self):
+        started = time.monotonic()
+        self._stages = []
         with self._lock:
             if self.device == "cuda":
                 self._retired.append((self.model, self.vad))
@@ -71,7 +75,18 @@ class Transcriber:
                 self._load_whisper()
             else:
                 self._load_parakeet()
-        self.log(f"Model ready: {self.name} on {self.device}.")
+        stages = ", ".join(f"{name} {seconds:.1f}s" for name, seconds in self._stages)
+        self.log(f"Model ready: {self.name} on {self.device}. Took {time.monotonic() - started:.1f}s"
+                 f"{f' ({stages})' if stages else ''}.")
+
+    @contextlib.contextmanager
+    def _stage(self, name):
+        """Time one part of loading, for the log."""
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._stages.append((name, time.monotonic() - started))
 
     def transcribe(self, audio):
         with self._lock:
@@ -93,7 +108,8 @@ class Transcriber:
 
     # ---- Parakeet (onnx-asr + ONNX Runtime) ----
     def _load_parakeet(self):
-        import onnxruntime as ort
+        with self._stage("runtime"):
+            import onnxruntime as ort
 
         name = self.cfg["parakeet_model"]
         self.name = name.removeprefix("nemo-")
@@ -104,11 +120,13 @@ class Transcriber:
             model = None
             try:
                 self.log(f"Loading {self.name} on GPU...")
-                model = self._parakeet_session(name, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
+                with self._stage("GPU model"):
+                    model = self._parakeet_session(name, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
                 encoder = getattr(model.asr, "_encoder", None)
                 if encoder is not None and "CUDAExecutionProvider" not in encoder.get_providers():
                     raise RuntimeError("CUDA provider did not load")
-                model.recognize(silence)  # warm-up; surfaces missing CUDA DLLs now
+                with self._stage("GPU warm-up"):
+                    model.recognize(silence)  # surfaces missing CUDA DLLs now
                 self.model, self.device = model, "cuda"
                 return
             except Exception as e:  # noqa: BLE001
@@ -126,8 +144,10 @@ class Transcriber:
             else:
                 self.log(f"No CUDA build of ONNX Runtime; loading {self.name} on CPU...")
         # int8 is ~4x smaller and much faster on CPU, for a small accuracy cost.
-        self.model = self._parakeet_session(name, ["CPUExecutionProvider"], "int8")
-        self.model.recognize(silence)
+        with self._stage("CPU model"):
+            self.model = self._parakeet_session(name, ["CPUExecutionProvider"], "int8")
+        with self._stage("CPU warm-up"):
+            self.model.recognize(silence)
         self.device = "cpu"
 
     def _parakeet_session(self, name, providers, quantization):

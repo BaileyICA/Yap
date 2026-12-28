@@ -46,6 +46,8 @@ To enable an NVIDIA GPU when running from source, swap ONNX Runtime for its CUDA
 | Hands-free (alternative) | `Ctrl + Alt + Space` toggles it |
 | Cancel | `Esc` while recording |
 
+The shortcuts work while the speech model is still loading: talk straight away and Yap types it once the model is ready. If you've switched windows by then, the text goes on the clipboard instead.
+
 Voice commands: "new line", "new paragraph", "scratch that" (drops what you just said in that sentence).
 
 Start a dictation with **"scratch that"** (or "delete that" / "undo that") to remove the previous dictation from the app you're typing in; say it again to remove the one before. Anything after it is typed as usual ("scratch that, meet on Friday"). For safety Yap only removes text while the same window is in front and nothing has been typed or clicked since that dictation; otherwise it shows "Nothing to scratch" and leaves the text alone.

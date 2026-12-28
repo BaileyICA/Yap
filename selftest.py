@@ -201,7 +201,7 @@ class _Pill:
 
 
 @contextlib.contextmanager
-def _dictation(transcribe, insert, live_words=False):
+def _dictation(transcribe, insert, live_words=False, load=None):
     """A real App with a pretend mic, speech model, pill and paste, and its worker running."""
     from yap import app
 
@@ -211,9 +211,10 @@ def _dictation(transcribe, insert, live_words=False):
         a.cfg.update(learn_hand_fixes=False, email_formatting=False, live_words=live_words)
         a.recorder = SimpleNamespace(start=lambda: None, stop=lambda: np.zeros(16000, dtype=np.float32),
                                      tail=lambda _seconds: (np.zeros(8000, dtype=np.float32), False))
-        a.tr = SimpleNamespace(load=lambda: None, device="cpu", transcribe=transcribe)
+        a.tr = SimpleNamespace(load=load or (lambda: None), device="cpu", transcribe=transcribe)
         threading.Thread(target=a.worker, daemon=True).start()
-        _wait(lambda: a.state == "idle", "the model to load")
+        if not load:
+            _wait(lambda: a.state == "idle", "the model to load")
         yield a
 
 
@@ -298,6 +299,82 @@ def _dictate():
         if "secret" in log or "10:00:03 Model ready" not in log:
             raise RuntimeError(f"clearing history left the log as {log!r}")
     return "failed paste kept, back-to-back dictations, cancel, pill, private log"
+
+
+def _dictate_while_loading():
+    """The hotkey records before the model is ready; the words arrive once it is, in the window they were meant for."""
+    from yap import app, inputwatch
+
+    window, pasted, copied = [7], [], []
+
+    @contextlib.contextmanager
+    def loading(error=None):
+        go = threading.Event()
+
+        def load():
+            go.wait(5)
+            if error:
+                raise RuntimeError(error)
+
+        with _dictation(lambda _audio: "early words", lambda text, _method: pasted.append(text), load=load) as a, \
+                mock.patch.object(inputwatch, "foreground", lambda: window[0]), \
+                mock.patch.object(app.pyperclip, "copy", copied.append):
+            yield a, go
+
+    def dictate(a, want):
+        a.start_rec("hold")
+        if a.state != "recording":
+            raise RuntimeError(f"the hotkey was ignored while loading (state {a.state})")
+        a.stop_rec()
+        if a.state != want:
+            raise RuntimeError(f"expected {want} after dictating while loading, got {a.state}")
+
+    with loading() as (a, go):
+        a.start_rec("hold")
+        a.stop_rec(discard=True)
+        if a.state != "loading":
+            raise RuntimeError(f"cancelling while loading left state {a.state}")
+        dictate(a, "busy")
+        dictate(a, "busy")
+        if pasted:
+            raise RuntimeError("pasted before the model was ready")
+        go.set()
+        _wait(lambda: a.state == "idle", "the early dictations")
+    if pasted != ["Early words"] * 2 or copied:
+        raise RuntimeError(f"pasted {pasted}, copied {copied}")
+
+    with loading() as (a, go):  # still talking when the model becomes ready
+        a.start_rec("hold")
+        go.set()
+        _wait(a.model_ready.is_set, "the model to load")
+        time.sleep(0.1)
+        if a.state != "recording" or a.overlay.shown != "Listening...":
+            raise RuntimeError(f"loading interrupted the recording: {a.state}, pill {a.overlay.shown!r}")
+        a.stop_rec()
+        _wait(lambda: a.state == "idle", "the dictation")
+    if len(pasted) != 3:
+        raise RuntimeError(f"pasted {pasted}")
+
+    with loading() as (a, go):  # another window is in front by the time the model is ready
+        dictate(a, "busy")
+        window[0] = 8
+        go.set()
+        _wait(lambda: a.state == "idle", "the dictation")
+        if a.overlay.shown != "Copied, press Ctrl+V":
+            raise RuntimeError(f"pill showed {a.overlay.shown!r}")
+    if len(pasted) != 3 or copied != ["Early words"]:
+        raise RuntimeError(f"pasted {pasted}, copied {copied}")
+
+    with loading("no model") as (a, go):
+        dictate(a, "busy")
+        a.start_rec("hold")
+        go.set()
+        _wait(lambda: a.model_error, "the load to fail")
+        a.stop_rec()
+        a.start_rec("hold")
+        if a.state != "loading" or a.jobs.unfinished_tasks:
+            raise RuntimeError(f"a failed load left state {a.state}")
+    return "recorded while loading, pasted when ready, copied if the window changed, failed load handled"
 
 
 def _live_words():
@@ -512,6 +589,7 @@ check("clipboard", _clipboard)
 check("text cleanup", _text)
 check("usage stats", _stats)
 check("dictation", _dictate)
+check("dictating while loading", _dictate_while_loading)
 check("live words", _live_words)
 check("lock screen", _lock_screen)
 check("meeting video", _crash_video)

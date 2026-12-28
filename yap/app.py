@@ -6,6 +6,7 @@ import time
 import winsound
 
 import keyboard
+import pyperclip
 import pystray
 from . import apps, autostart, config, history, inputwatch, stats, textproc, uia, updater
 from .audio import Recorder, SAMPLE_RATE
@@ -30,6 +31,21 @@ def _norm(name):
 
 def _combo(s):
     return {_norm(k.strip()) for k in s.split("+")}
+
+
+def _since_launch():
+    """Seconds since Windows started this process, so start-up times in the log include loading Python itself."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    times = [wintypes.FILETIME() for _ in range(4)]  # created, exited, kernel, user
+    if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *map(ctypes.byref, times)):
+        return 0.0
+    # FILETIME counts 100 ns steps from 1601.
+    return time.time() - (((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime) / 1e7 - 11644473600)
 
 
 def _typing_keys(combo):
@@ -89,7 +105,7 @@ class App:
 
     # ---- recording control (called from keyboard hook thread; keep it fast) ----
     def start_rec(self, mode, via="hold"):
-        if self.state not in ("idle", "busy") or not self.enabled:
+        if self.state not in ("loading", "idle", "busy") or self.model_error or not self.enabled:
             return
         self.rec_allowance = _typing_keys(self.hold if via == "hold" else self.toggle)
         try:
@@ -114,6 +130,8 @@ class App:
             time.sleep(pause)
             if self.state != "recording" or self.t0 != started or not self.cfg["live_words"]:
                 return
+            if not self.model_ready.is_set():
+                continue
             audio, cut = self.recorder.tail(LIVE_SECONDS)
             t = time.monotonic()
             try:
@@ -138,12 +156,21 @@ class App:
         self.mode = None
         keep = not discard and len(audio) / SAMPLE_RATE >= self.cfg["min_recording_seconds"]
         with self.state_lock:
+            keep = keep and not self.model_error
+            loading = not self.model_ready.is_set()
             if keep:
-                self.jobs.put((audio, self.rec_allowance))
+                # Loading can take long enough to switch windows, so remember where this was meant to go.
+                self.jobs.put((audio, self.rec_allowance, inputwatch.foreground() if loading else None))
             # An earlier dictation can still be in progress when this one is thrown away.
-            self.state = "busy" if self.jobs.unfinished_tasks else "idle"
+            self.state = ("busy" if self.jobs.unfinished_tasks
+                          else "loading" if loading or self.model_error else "idle")
         self._tray_status()
-        if self.state == "busy":
+        if self.model_error:
+            self.overlay.show("info", "Model failed to load")
+            self._hide_soon(1.5)
+        elif loading:
+            self.overlay.show("working", "Loading model...")
+        elif self.state == "busy":
             self.overlay.show("working", "Transcribing...")
         else:
             self.overlay.hide()
@@ -178,7 +205,7 @@ class App:
         self.swallow_release = False
         self._defuse_win()
         double = self.cfg["double_tap_hands_free"] and now - self.last_tap <= self.cfg["double_tap_window"]
-        if self.state in ("idle", "busy"):
+        if self.state in ("loading", "idle", "busy"):
             if double:
                 self.last_tap = 0.0
                 self.swallow_release = True
@@ -244,7 +271,7 @@ class App:
     def on_toggle(self):
         if self.state == "recording":
             self.stop_rec(via="toggle")
-        elif self.state in ("idle", "busy"):
+        elif self.state in ("loading", "idle", "busy"):
             self.start_rec("toggle", via="toggle")
 
     def begin_key_capture(self, callback):
@@ -287,26 +314,37 @@ class App:
         try:
             self.tr.load()
         except Exception as e:  # noqa: BLE001
-            self.model_error = str(e)
-            self.model_ready.set()
+            with self.state_lock:
+                self.model_error = str(e)
+                self.model_ready.set()
+                while self.jobs.unfinished_tasks:  # dictated while loading; nothing can transcribe it
+                    self.jobs.get()
+                    self.jobs.task_done()
+                if self.state == "busy":
+                    self.state = "loading"
             self.log(f"FATAL: could not load any speech model: {type(e).__name__}: {e}")
             self.overlay.show("info", "Model failed to load")
             self._tray_status("#ff453a", "model failed to load - see data/yap.log")
             if self.window:
                 self.window.update(f"Speech model failed to load: {e}")
             return
-        self.model_ready.set()
-        if self.state == "loading":
-            self.state = "idle"
-        self._result("done", f"Ready ({self.tr.device.upper()})")
-        self._hide_soon(1.5)
+        with self.state_lock:
+            self.model_ready.set()
+            if self.state == "loading":
+                self.state = "idle"
+        self.log(f"Ready to transcribe {_since_launch():.1f}s after launch.")
+        if self.state == "busy":  # dictated while the model was loading
+            self.overlay.show("working", "Transcribing...")
+        else:
+            self._result("done", f"Ready ({self.tr.device.upper()})")
+            self._hide_soon(1.5)
         self._tray_status()
         if self.window:
             self.window.update(f"Ready — speech model on {self.tr.device.upper()}")
         while True:
-            audio, allowance = self.jobs.get()
+            audio, allowance, target = self.jobs.get()
             t = time.time()
-            saved = False
+            saved = moved = False
             try:
                 raw = self.tr.transcribe(audio)
                 took = time.time() - t
@@ -316,7 +354,9 @@ class App:
                 scratched = undo and self._scratch_last(allowance)
                 text = textproc.clean(raw, self.cfg)
                 text = textproc.polish(text, self.cfg)
-                text = self._format_for_app(text)
+                moved = target is not None and inputwatch.foreground() != target
+                if not moved:
+                    text = self._format_for_app(text)
                 if text:
                     if self.cfg["add_trailing_space"]:
                         text += " "
@@ -325,17 +365,20 @@ class App:
                         saved = self.cfg["history_days"] >= 0
                     except OSError as e:
                         self.log(f"history not saved: {e}")
-                    insert(text, self.cfg["insert_method"])
-                    self._remember(text, allowance)
+                    if moved:
+                        pyperclip.copy(text)
+                    else:
+                        insert(text, self.cfg["insert_method"])
+                        self._remember(text, allowance)
                     self.edit_watch += 1
-                    if self.cfg["learn_hand_fixes"]:
+                    if self.cfg["learn_hand_fixes"] and not moved:
                         threading.Thread(target=self._watch_edits, args=(self.edit_watch, text.rstrip()),
                                          daemon=True).start()
                     try:
                         stats.record(text, len(audio) / SAMPLE_RATE)
                     except OSError as e:
                         self.log(f"stats not saved: {e}")
-                    self._result("done", "Done")
+                    self._result("done", "Copied, press Ctrl+V" if moved else "Done")
                 elif undo:
                     self._result("done" if scratched else "info", "Scratched" if scratched else "Nothing to scratch")
                 else:
@@ -356,7 +399,7 @@ class App:
                 if self.state == "busy" and not self.jobs.unfinished_tasks:
                     self.state = "idle"
             self._tray_status()
-            self._hide_soon(0.6)
+            self._hide_soon(2.5 if moved else 0.6)
 
     def _format_for_app(self, text):
         """Shape the text for the app it's going into: emails get greeting and sign-off lines."""
@@ -648,7 +691,9 @@ class App:
             history.prune(self.cfg["history_days"])
         except (OSError, ValueError) as e:
             self.log(f"Could not prune history: {e}")
+        began = _since_launch()
         self.window = Window(self, visible=show_window)
+        opened = _since_launch()
         threading.Thread(target=_wait_for_open, args=(self.window,), daemon=True).start()
         threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self._update_loop, daemon=True).start()
@@ -661,7 +706,10 @@ class App:
             self.cfg["toggle_hotkey"] = config.DEFAULTS["toggle_hotkey"]
             self.toggle = _combo(self.cfg["toggle_hotkey"])
             self.toggle_hotkey_id = keyboard.add_hotkey(self.cfg["toggle_hotkey"], self.on_toggle)
-        self.overlay.show("info", "Loading model...")
+        self.log(f"Start-up: code loaded at {began:.1f}s, window built at {opened:.1f}s, "
+                 f"shortcuts working at {_since_launch():.1f}s after launch.")
+        if self.state == "loading":  # not if a dictation has started already
+            self.overlay.show("info", "Loading model...")
         hint = f"Hold {self.cfg['hold_hotkey']} to dictate"
         menu = pystray.Menu(
             pystray.MenuItem(hint, None, enabled=False),
