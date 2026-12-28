@@ -13,7 +13,7 @@ from .audio import Recorder, SAMPLE_RATE
 from .branding import icon as _icon
 from .inject import erase, insert
 from .overlay import Overlay
-from .transcribe import Transcriber
+from .speech import SpeechProcess, SpeechStopped
 from .meetings import MeetingCapture
 from .window import Window
 
@@ -59,7 +59,7 @@ class App:
         self.overlay = Overlay(self.cfg["overlay_style"])
         self.recorder = Recorder(on_level=self.overlay.level, log=self.log)
         self.recorder.microphone = self.cfg["microphone"]
-        self.tr = Transcriber(self.cfg, log=self.log)
+        self.tr = SpeechProcess(self.cfg, log=self.log)
         self.hold = _combo(self.cfg["hold_hotkey"])
         self.toggle = _combo(self.cfg["toggle_hotkey"])
         self.cancel = _combo(self.cfg["cancel_key"])
@@ -388,8 +388,8 @@ class App:
                 self.log(f"error: {type(e).__name__}: {e}")
                 self._result("info", "Not pasted, see History" if saved else "Error (see data/yap.log)")
                 # A dead CUDA context (driver reset, sleep) fails every clip until the model is reloaded.
-                if self.tr.device == "cuda" and "CUDA failure" in str(e):
-                    self.log("GPU stopped responding; reloading the speech model")
+                if isinstance(e, SpeechStopped) or (self.tr.device == "cuda" and "CUDA failure" in str(e)):
+                    self.log("Reloading the speech model")
                     try:
                         self.tr.load()  # retries GPU, falls back to CPU in auto mode
                     except Exception as reload_error:  # noqa: BLE001
@@ -687,6 +687,7 @@ class App:
             os.system(f'notepad.exe "{path}"')
 
     def run(self, show_window=True):
+        threading.Thread(target=self.worker, daemon=True).start()  # first, as the model takes the longest
         try:
             history.prune(self.cfg["history_days"])
         except (OSError, ValueError) as e:
@@ -694,8 +695,9 @@ class App:
         began = _since_launch()
         self.window = Window(self, visible=show_window)
         opened = _since_launch()
+        if self.model_error:  # failed before there was a window to say so
+            self.window.update(f"Speech model failed to load: {self.model_error}")
         threading.Thread(target=_wait_for_open, args=(self.window,), daemon=True).start()
-        threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self._update_loop, daemon=True).start()
         inputwatch.start()
         keyboard.hook(self.on_key)

@@ -569,37 +569,66 @@ def _junk():
 
 
 def _model():
-    from yap.transcribe import Transcriber
+    """The real model, in its own process: loading must not freeze this one, and it can be replaced if it dies."""
+    from yap.speech import SpeechProcess, SpeechStopped
 
-    cfg = config.load()
-    tr = Transcriber(cfg, log=lambda m: print(f"       {m}"))
+    tr = SpeechProcess(config.load(), log=lambda m: print(f"       {m}"))
+    ticks, loading = [], threading.Event()
+
+    def tick():
+        while not loading.is_set():
+            ticks.append(time.monotonic())
+            time.sleep(0.01)
+
+    threading.Thread(target=tick, daemon=True).start()
     t = time.time()
     tr.load()
     load = time.time() - t
+    loading.set()
+    freeze = max(b - a for a, b in zip(ticks, ticks[1:]))
+    if freeze > 0.5:
+        raise RuntimeError(f"loading froze Yap for {freeze:.1f}s")
 
     # 3 seconds of silence: must come back empty, not hallucinated text.
+    silence = np.zeros(16000 * 3, dtype=np.float32)
     t = time.time()
-    out = tr.transcribe(np.zeros(16000 * 3, dtype=np.float32))
-    return f"{tr.name} on {tr.device}  load={load:.1f}s  silence->{out!r} in {time.time() - t:.2f}s"
+    out = tr.transcribe(silence)
+    took = time.time() - t
+    tr._process.kill()
+    try:
+        tr.transcribe(silence)
+    except SpeechStopped:
+        pass
+    else:
+        raise RuntimeError("a dead speech process went unnoticed")
+    tr.load()
+    if tr.transcribe(silence) != out:
+        raise RuntimeError("the reloaded model answers differently")
+    return f"on {tr.device}  load={load:.1f}s, longest freeze {freeze:.2f}s  silence->{out!r} in {took:.2f}s"
 
 
-check("config.json", _config)
-check("microphone", _mic)
-check("clipboard", _clipboard)
-check("text cleanup", _text)
-check("usage stats", _stats)
-check("dictation", _dictate)
-check("dictating while loading", _dictate_while_loading)
-check("live words", _live_words)
-check("lock screen", _lock_screen)
-check("meeting video", _crash_video)
-check("dog", _dog)
-check("monitors", _monitors)
-check("noise", _junk)
-check("speech model", _model)
+def main():
+    check("config.json", _config)
+    check("microphone", _mic)
+    check("clipboard", _clipboard)
+    check("text cleanup", _text)
+    check("usage stats", _stats)
+    check("dictation", _dictate)
+    check("dictating while loading", _dictate_while_loading)
+    check("live words", _live_words)
+    check("lock screen", _lock_screen)
+    check("meeting video", _crash_video)
+    check("dog", _dog)
+    check("monitors", _monitors)
+    check("noise", _junk)
+    check("speech model", _model)
 
-print()
-if failures:
-    print("FAILED:", ", ".join(failures))
-    sys.exit(1)
-print("All checks passed.")
+    print()
+    if failures:
+        print("FAILED:", ", ".join(failures))
+        sys.exit(1)
+    print("All checks passed.")
+
+
+if __name__ == "__main__":  # the speech process imports this file too
+    main()
