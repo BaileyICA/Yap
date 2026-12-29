@@ -1,6 +1,15 @@
 """Short release notes shown in the What's new dialog, newest first."""
 
 CHANGES = [
+    ("1.11.0", [
+        "Edit by voice: select text, press Ctrl+Alt+J and say \"make this shorter\". Needs Ollama; see Settings.",
+        "Automatic paragraphs: pause after a sentence and Yap starts a new one.",
+        "Dictation fits in around your cursor, with the right spacing and capitals.",
+        "Search everything you've ever dictated on the History page.",
+        "Words said twice by accident are removed (\"can you can you\").",
+        "Shortcuts work about a second after launch, and you can dictate while the speech model loads.",
+        "Dictated words that older versions left in the log are now cleared.",
+    ]),
     ("1.10.0", [
         "Live words: see what you're saying above the visual while you talk. Turn it off in Settings.",
         "A new dog: a tri-colour border collie that chases a ball while it transcribes and naps when it's quiet.",
