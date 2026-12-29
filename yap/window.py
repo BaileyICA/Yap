@@ -12,7 +12,7 @@ from tkinter import font as tkfont, messagebox, ttk
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
-from . import audio, autostart, changelog, config, history, llm, stats, textproc, updater
+from . import audio, autostart, changelog, config, history, llm, minutes, stats, textproc, updater
 from .branding import BRAND_NAVY, icon as yap_icon
 from .meetings import (add_folder, delete_meeting, list_folders, list_meetings, load_meeting, monitors,
                        remove_folder, set_group)
@@ -840,7 +840,8 @@ class Window:
     # ------------------------------------------------------- meetings ----
 
     def _meetings(self):
-        self._header(self.main, "Meetings", "Your recordings stay on this computer.")
+        self._header(self.main, "Meetings", "Your recordings stay on this computer. Only a transcript goes to Claude, "
+                                            "and only if you send it.")
         body = tk.Frame(self.main, bg=BG)
         body.pack(fill="both", expand=True, padx=px(36), pady=(0, px(28)))
         left = tk.Frame(body, bg=BG, width=px(280))
@@ -946,7 +947,7 @@ class Window:
     def _meetings_key(self, meetings=None):
         """What the Meetings page shows, so a status message only rebuilds it when this changes."""
         meetings = list_meetings() if meetings is None else meetings
-        return (self.app.state, self.app.meeting_capture is not None,
+        return (self.app.state, self.app.meeting_capture is not None, self.app.minutes_folder, self.app.minutes_result,
                 tuple((item["folder"], item.get("status"), item.get("group")) for item in meetings))
 
     def _start(self):
@@ -1035,7 +1036,10 @@ class Window:
         if data.get("status") == "recording":
             self._banner(box, "This recording was interrupted. The files below hold what was captured.", AMBER)
 
-        self._label(box, "FILES  ·  hand these to your transcription tool", 8, FAINT, bold=True).pack(
+        if not live and os.path.exists(os.path.join(folder, minutes.TRACKS[0][0])):
+            self._minutes_control(box, folder)
+
+        self._label(box, "FILES", 8, FAINT, bold=True).pack(
             anchor="w", pady=(px(18), px(6)))
         for name in sorted(os.listdir(folder)):
             path = os.path.join(folder, name)
@@ -1046,6 +1050,22 @@ class Window:
             Button(row.body, "Open", lambda p=path: os.startfile(p), "secondary", size=9).pack(side="right")
             self._label(row.body, name, 10, bold=True).pack(side="left")
             self._label(row.body, f"{os.path.getsize(path) / 1e6:.1f} MB", 9, MUTED).pack(side="left", padx=(px(10), 0))
+
+    def _minutes_control(self, parent, folder):
+        """The button that hands a meeting to Claude, and how that went."""
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", pady=(px(16), 0))
+        if self.app.minutes_folder == folder:
+            Chip(row, "Writing the transcript…", AMBER).pack(side="left")
+            return
+        if self.app.minutes_folder:
+            Chip(row, "Busy with another meeting's transcript…", AMBER).pack(side="left")
+            return
+        Button(row, "Make minutes with Claude", lambda: self.app.make_minutes(folder), icon=GLYPH["edit"]).pack(
+            side="left")
+        done, message, worked = self.app.minutes_result
+        if done == folder:
+            self._banner(parent, message, GREEN if worked else AMBER)
 
     def _group_control(self, parent, folder, current):
         folders = list_folders()
@@ -1284,6 +1304,39 @@ class Window:
         Button(where, "Open", lambda: os.makedirs(folder, exist_ok=True) or os.startfile(folder), "secondary",
                GLYPH["folder"], size=9).pack(side="right")
         self._label(where, folder, 9, FAINT).pack(side="left")
+        self._divider(notes)
+        self._label(notes, "Minutes instructions", 10, bold=True).pack(anchor="w")
+        self._label(notes, "What \"Make minutes with Claude\" asks for. The transcript is attached to it.", 9,
+                    MUTED).pack(anchor="w", pady=(px(1), px(10)))
+        field = tk.Frame(notes, bg=FIELD, height=px(230))
+        field.pack(fill="x")
+        field.pack_propagate(False)
+        prompt = self._text(field)
+        prompt.insert("1.0", self.app.cfg["minutes_prompt"])
+        actions = tk.Frame(notes, bg=CARD)
+        actions.pack(fill="x", pady=(px(12), 0))
+        saved = self._label(actions, "", 9, FAINT)
+
+        def save():
+            text = prompt.get("1.0", "end").strip() or config.DEFAULTS["minutes_prompt"]
+            try:
+                config.save_updates(minutes_prompt=text)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Could not save the instructions", str(exc), parent=self.root)
+                return
+            self.app.cfg["minutes_prompt"] = text
+            prompt.delete("1.0", "end")
+            prompt.insert("1.0", text)
+            saved.configure(text="Saved")
+
+        def reset():
+            prompt.delete("1.0", "end")
+            prompt.insert("1.0", config.DEFAULTS["minutes_prompt"])
+            save()
+
+        Button(actions, "Save instructions", save, icon=GLYPH["save"], size=9).pack(side="right")
+        Button(actions, "Use the default", reset, "secondary", size=9).pack(side="right", padx=(0, px(8)))
+        saved.pack(side="left")
 
         self._section(page, "Updates")
         updates = self._settings_card(page)

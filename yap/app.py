@@ -8,7 +8,7 @@ import winsound
 import keyboard
 import pyperclip
 import pystray
-from . import apps, autostart, config, history, inputwatch, llm, stats, textproc, uia, updater
+from . import apps, autostart, config, history, inputwatch, llm, minutes, stats, textproc, uia, updater
 from .audio import Recorder, SAMPLE_RATE
 from .branding import icon as _icon
 from .inject import copy_selection, erase, insert
@@ -85,6 +85,8 @@ class App:
         self.hotkey_ids = {}  # setting name -> the registered shortcut
         self.editing = False  # the current recording is an instruction for the selected text
         self.meeting_capture = None
+        self.minutes_folder = None  # the meeting being turned into a transcript for Claude
+        self.minutes_result = (None, "", True)  # (meeting folder, message, worked) from the last one
         self.model_ready = threading.Event()
         self.model_error = None
         # "Scratch that": what the last dictations inserted, newest last, while nothing has been
@@ -623,7 +625,7 @@ class App:
         if not updater.can_self_update(info):
             os.startfile(info["page"])  # running from source, or the exe's folder isn't writable
             return
-        if (self.meeting_capture
+        if (self.meeting_capture or self.minutes_folder
                 or self.state in ("recording", "busy", "meeting_starting", "meeting_saving")):
             self.window.update("Finish the current recording or meeting, then update.")
             return
@@ -760,6 +762,39 @@ class App:
                 self._tray_status()
 
         threading.Thread(target=finish, daemon=False).start()
+
+    def make_minutes(self, folder):
+        """Write the meeting's transcript, then open it in Claude with the minutes instructions filled in."""
+        if self.minutes_folder:
+            return
+        if self.model_error or not self.model_ready.is_set():
+            self.minutes_result = (folder, "The speech model failed to load." if self.model_error
+                                   else "The speech model is still loading. Try again in a few seconds.", False)
+            self.window.update("")
+            return
+        self.minutes_folder = folder
+        self.window.update("")
+
+        def run():
+            started = time.monotonic()
+            try:
+                path = minutes.write_transcript(folder, self.tr.words, self.cfg)
+                self.log(f"Meeting transcript written in {time.monotonic() - started:.1f}s")
+                minutes.open_in_claude(path, self.cfg["minutes_prompt"].strip()
+                                       or config.DEFAULTS["minutes_prompt"])
+                result = "Opened in Claude. Check it there, then press Send.", True
+            except minutes.MinutesError as e:
+                result = str(e), False
+            except SpeechStopped:
+                result = "The speech model stopped. Dictate something to restart it, then try again.", False
+            except Exception as e:  # noqa: BLE001
+                self.log(f"Minutes failed: {type(e).__name__}: {e}")
+                result = f"Could not make the minutes: {e}", False
+            self.minutes_result = (folder, *result)
+            self.minutes_folder = None
+            self.window.update("")
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _toggle_autostart(self, *_):
         autostart.set_enabled(not autostart.enabled())

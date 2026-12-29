@@ -543,6 +543,77 @@ def _crash_video():
     return f"{saved} of {whole} frames survive a crash"
 
 
+def _minutes():
+    """Both sides of a meeting end up in one transcript, in order, and Claude is opened with it."""
+    import json
+    import wave
+    from urllib.parse import parse_qs, urlsplit
+
+    from yap import minutes
+
+    said = {"microphone.wav": [(1.0, 1.3, " Hello"), (1.3, 1.6, " open"), (1.6, 1.9, " ai."), (9.0, 9.5, " Agreed.")],
+            "computer.wav": [(5.5, 6.0, " Hi"), (6.0, 6.5, " there.")]}
+    opened, updates = [], []
+
+    def words(path):
+        if len(minutes.read_wav(path)) != 1600:
+            raise RuntimeError("the recording was read wrongly")
+        return said[os.path.basename(path)]
+
+    with tempfile.TemporaryDirectory() as folder, _dictation(lambda _audio: "", lambda _text, _method: None) as a, \
+            mock.patch.object(minutes, "claude_installed", lambda: installed), \
+            mock.patch.object(minutes.os, "startfile", opened.append, create=True):
+        for name in said:
+            with wave.open(os.path.join(folder, name), "wb") as f:
+                f.setnchannels(1)
+                f.setsampwidth(2)
+                f.setframerate(16000)
+                f.writeframes(bytes(3200))
+        with open(os.path.join(folder, "meeting.json"), "w", encoding="utf-8") as f:
+            json.dump({"title": "Test & plan", "created": "2026-12-29T09:00:00", "duration": 3700,
+                       "computer_offset": -0.5}, f)
+        a.window = SimpleNamespace(update=lambda *_: updates.append(a.minutes_folder))
+        a.tr.words = words
+        a.cfg.update(replacements={"open ai": "OpenAI"}, minutes_prompt="Minutes, please: who & what?")
+
+        def make():
+            a.make_minutes(folder)
+            _wait(lambda: not a.minutes_folder, "the minutes")
+            return a.minutes_result
+
+        installed = True
+        result = make()
+        if result != (folder, "Opened in Claude. Check it there, then press Send.", True) or updates != [folder, None]:
+            raise RuntimeError(f"finished with {result}, updates {updates}")
+        path = os.path.join(folder, minutes.TRANSCRIPT)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        lines = [line for line in text.splitlines() if line.startswith("**[")]
+        want = ["**[00:01] Microphone:** Hello OpenAI.", "**[00:05] Computer audio:** Hi there.",
+                "**[00:09] Microphone:** Agreed."]
+        if lines != want or "# Test & plan" not in text or "Length: 1:01:40" not in text:
+            raise RuntimeError(f"transcript is wrong: {text}")
+        link = urlsplit(opened[0])
+        if (link.scheme, link.netloc, link.path) != ("claude", "cowork", "/new") or \
+                parse_qs(link.query) != {"q": ["Minutes, please: who & what?"], "file": [path]}:
+            raise RuntimeError(f"opened {opened[0]}")
+
+        a.cfg["minutes_prompt"] = "Be thorough. " * 300  # too long for a link, so it goes in a file
+        make()
+        files = parse_qs(urlsplit(opened[1]).query)["file"]
+        if len(opened[1]) > minutes.MAX_LINK or files != [path, os.path.join(folder, minutes.INSTRUCTIONS)]:
+            raise RuntimeError(f"long instructions opened {opened[1][:200]}")
+        installed = False
+        if make()[2] or len(opened) != 2:
+            raise RuntimeError("a missing Claude app went unnoticed")
+        said = {name: [] for name in said}
+        if make()[1] != "No speech was found in this recording.":
+            raise RuntimeError(f"a silent meeting gave {a.minutes_result}")
+        if len(minutes.claude_link(path, config.DEFAULTS["minutes_prompt"])) > minutes.MAX_LINK - 300:
+            raise RuntimeError("the default instructions barely fit in a link")
+    return "both sides in order, names fixed, Claude opened with the transcript"
+
+
 def _dog():
     """The sprite sheet holds every frame the pill asks for, each drawn and none cut off by its cell."""
     from yap import overlay
@@ -762,6 +833,17 @@ def _model():
     t = time.time()
     out = tr.transcribe(silence)
     took = time.time() - t
+    with tempfile.TemporaryDirectory() as folder:
+        import wave
+
+        path = os.path.join(folder, "silence.wav")
+        with wave.open(path, "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(16000)
+            f.writeframes(bytes(2 * len(silence)))
+        if tr.words(path):
+            raise RuntimeError("words heard in a silent meeting")
     tr._process.kill()
     try:
         tr.transcribe(silence)
@@ -786,6 +868,7 @@ def main():
     check("live words", _live_words)
     check("lock screen", _lock_screen)
     check("meeting video", _crash_video)
+    check("meeting minutes", _minutes)
     check("dog", _dog)
     check("monitors", _monitors)
     check("noise", _junk)

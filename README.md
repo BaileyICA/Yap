@@ -105,9 +105,11 @@ History of every dictation is in `data/history.jsonl`, and the **History** page 
 
 ## Meeting recordings
 
-Open **Yap → Meetings**, enter an optional title, and click **Start recording**. Yap records your microphone, your default Windows speaker output (for Zoom/Teams/browser calls, optional) and your primary screen (optional). Click **Stop & save** when the meeting ends. Yap does no transcription or note-taking for meetings; hand the files to a separate tool.
+Open **Yap → Meetings**, enter an optional title, and click **Start recording**. Yap records your microphone, your default Windows speaker output (for Zoom/Teams/browser calls, optional) and your primary screen (optional). Click **Stop & save** when the meeting ends.
 
-Each meeting stays in `data/meetings/<timestamp>/` as `microphone.wav`, `computer.wav`, `screen.mp4` (5 fps, up to 1920 px wide) and `meeting.json`. The screen recording has no sound; the WAV files are 16 kHz mono and the computer audio may start slightly after the microphone (`computer_offset` in `meeting.json`).
+To get minutes, open the meeting and click **Make minutes with Claude**. Yap turns the recording into text on your PC, with your microphone and the computer audio labelled separately, and opens a new Cowork task in [Claude's desktop app](https://claude.com/download) with that transcript attached and your instructions filled in. Check it, then press Send in Claude. The audio and video are never sent. Change what it asks for under **Settings → Meeting recordings → Minutes instructions**.
+
+Each meeting stays in `data/meetings/<timestamp>/` as `microphone.wav`, `computer.wav`, `screen.mp4` (5 fps, up to 1920 px wide) and `meeting.json`, plus `transcript-for-claude.md` once you make minutes. The screen recording has no sound; the WAV files are 16 kHz mono and the computer audio may start slightly after the microphone (`computer_offset` in `meeting.json`).
 
 On a fresh environment, install Python dependencies with `.venv\Scripts\python -m pip install -r requirements.txt`. The dashboard and meeting capture use the same `python -m yap` launcher as dictation. Auto-start remains tray-only; opening the desktop shortcut shows the window.
 

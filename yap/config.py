@@ -84,6 +84,18 @@ DEFAULTS = {
     "replacements": {"open ai": "OpenAI"},
     # Say the phrase, get the expansion. Example: "my email" -> your address.
     "snippets": {},
+    # What "Make minutes with Claude" asks for on the Meetings page. The transcript is attached to it.
+    "minutes_prompt": (
+        "Write the minutes of this meeting from the attached transcript, as a document.\n\n"
+        "Include:\n"
+        "- Title, date and who was there\n"
+        "- A short summary\n"
+        "- Topics discussed, with their times\n"
+        "- Actions: who, what and when it's due\n"
+        "- Decisions, open questions and risks\n\n"
+        "Work out who is speaking from what is said. Speech recognition wrote the transcript, so expect some "
+        "wrong words. Mark anything you're unsure of, and don't make up names, dates or details."
+    ),
     # Optional local LLM cleanup via Ollama (https://ollama.com). Free, offline.
     # Editing by voice uses the same url and model, whether or not this clean-up is enabled.
     "polish": {

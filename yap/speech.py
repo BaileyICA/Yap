@@ -16,6 +16,7 @@ class SpeechStopped(RuntimeError):
 
 def _serve(conn, cfg):
     """The speech process: answer (job, action, data) requests until Yap goes away."""
+    from .minutes import read_wav
     from .transcribe import Transcriber
 
     sending = threading.Lock()
@@ -43,6 +44,9 @@ def _serve(conn, cfg):
         cfg.update(latest)  # the dictionary can change while Yap runs
         return model.transcribe(audio)
 
+    def words(path):
+        return model.words(read_wav(path))  # read here, as an hour of sound is slow to hand over
+
     while True:
         try:
             job, action, data = conn.recv()
@@ -50,12 +54,14 @@ def _serve(conn, cfg):
             os._exit(0)  # skip clean-up: freeing a dead CUDA session can crash
         if action == "load":
             run(job, load)
+        elif action == "words":
+            threading.Thread(target=run, args=(job, lambda path=data: words(path)), daemon=True).start()
         else:
             threading.Thread(target=run, args=(job, lambda data=data: transcribe(*data)), daemon=True).start()
 
 
 class SpeechProcess:
-    """Transcriber's load() and transcribe(), carried out in the speech process."""
+    """Transcriber's load(), transcribe() and words(), carried out in the speech process."""
 
     def __init__(self, cfg, log=print):
         self.cfg = cfg
@@ -85,6 +91,10 @@ class SpeechProcess:
 
     def transcribe(self, audio):
         return self._ask("transcribe", (audio, dict(self.cfg)))
+
+    def words(self, path):
+        """[(start_s, end_s, text)] for each word in a WAV file."""
+        return self._ask("words", path)
 
     def _ask(self, action, data=None):
         answer, job = Future(), next(self._ids)
