@@ -158,6 +158,8 @@ more nice note open part plan read real ready rest ride right road say see seem 
 site sort sound start state still stop sure talk team test text than thank then those though told
 try turn wait walk wall wash watch water week while white whole word world write wrong
 """.split())
+_MONTHS = set("january february march april may june july august september october november december".split())
+_DATE_WORDS = _MONTHS | set("monday tuesday wednesday thursday friday saturday sunday".split())
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 _JOINER = re.compile(r"[\s-]+")
 
@@ -191,7 +193,7 @@ def _vocab_score(heard, term, sentence_start):
     if any(c.isupper() for c in term) and not any(c.isupper() for c in heard):
         return 0.0  # speech models capitalise names they don't know; lowercase means an ordinary word
     heard_words = _WORD.findall(heard)
-    if all(w.lower() in _COMMON for w in heard_words) or h == t + "s":
+    if all(w.lower() in _COMMON or w.lower() in _DATE_WORDS for w in heard_words) or h == t + "s":
         return 0.0
     if len(heard_words) > len(term.split()) and any(w.lower() in _COMMON for w in heard_words):
         return 0.0  # don't swallow a neighbour: "to Sarah" is not a mis-hearing of "Sarah"
@@ -233,9 +235,20 @@ def apply_vocabulary(text, vocabulary):
     return "".join(out) + text[pos:]
 
 
+# Heard words that are only a name when capitalised. Rarer ones ("clawed" for Claude) are always swapped.
+_NAME_OR_WORD = _COMMON | {"mark"}
+
+
 def fix_words(text, cfg):
     """The user's dictionary: explicit replacements first, then vocabulary spellings."""
-    text = apply_map(text, cfg["replacements"], keep_punctuation=True)
+    names = {heard: name for heard, name in cfg["replacements"].items()
+             if name.isalpha() and name.istitle() and heard.lower() in _NAME_OR_WORD}
+    text = apply_map(text, {heard: r for heard, r in cfg["replacements"].items() if heard not in names},
+                     keep_punctuation=True)
+    for heard, name in names.items():
+        # "Mark" is the name to fix, but "mark it off" is the verb: speech models capitalise common names.
+        text = re.sub(rf"(?<!\w){re.escape(heard)}(?!\w)",
+                      lambda m, name=name: name if m.group()[0].isupper() else m.group(), text, flags=re.IGNORECASE)
     return apply_vocabulary(text, cfg["vocabulary"])
 
 
@@ -304,7 +317,6 @@ _ORDINAL_UNITS = {w: n for n, w in enumerate(
     "fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth".split(), 1)}
 _ORDINAL_TENS = {w: 10 * n for n, w in enumerate(
     "twentieth thirtieth fortieth fiftieth sixtieth seventieth eightieth ninetieth".split(), 2)}
-_MONTHS = set("january february march april may june july august september october november december".split())
 _NUM_WORD = re.compile(r"[A-Za-z]+")
 _NUM_GAP = re.compile(r" +|-")
 # Under ten stays a word ("one of them", "two options") unless a unit makes it a quantity.
@@ -312,6 +324,32 @@ _UNIT_AFTER = re.compile(
     r"\s*(?:%|[ap]\.?\s?m\b|o'clock\b|percent\b|per cent\b|dollars?\b|cents?\b|degrees?\b|kilo\w*|"
     r"km\b|kms\b|kg\b|kgs\b|mph\b|met(?:re|er)s?\b|centimet\w+|millimet\w+|cm\b|mm\b|grams?\b|"
     r"lit(?:re|er)s?\b|ml\b|[kmgt]b\b|[kmg]?hz\b)", re.IGNORECASE)
+
+
+# "at ten thirty" is a time, but "two forty volt relays" and "after two thirty minute calls" are not.
+_TIME_BEFORE = re.compile(r"\b(?:at|by|before|after|until|till|from|since|around|(?:from|between) (?:\S+ ){1,3}(?:to|and)) $",
+                          re.IGNORECASE)
+_AM_PM = re.compile(r" [ap]\.?\s?m\b", re.IGNORECASE)
+_TIME_AFTER = re.compile(r" (?:meeting|appointment|call|flight|train|bus|start|finish|booking|slot|session)\b", re.IGNORECASE)
+_NOT_TIME = re.compile(
+    r"-| (?:point|and a half|hundred|thousand|million|mil|bucks|grand|each|per|volts?|amps?|watts?|ohms?|milli\w+|minutes?|seconds?|"
+    r"hours?|days?|weeks?|months?|years?|foot|feet|inch(?:es)?|tonnes?|tons?|people|pages?|"
+    r"an? (?:hour|day|week|month|year|head|piece|unit))\b", re.IGNORECASE)
+
+
+def _read_time(words, i, text):
+    """(time, next index) for a spoken hour and minutes at words[i], such as "ten thirty", else None."""
+    hour = _UNITS.get(words[i].group().lower(), 0)
+    if not 1 <= hour <= 12 or i + 1 == len(words) or text[words[i].end():words[i + 1].start()] != " ":
+        return None
+    minutes, j, ordinal, scale = _read_number(words, i + 1, text)
+    if not 10 <= minutes <= 59 or ordinal or scale:
+        return None
+    before, rest = text[:words[i].start()], text[words[j - 1].end():]
+    if not _AM_PM.match(rest) and (_NOT_TIME.match(rest) or _UNIT_AFTER.match(rest) or not (
+            _TIME_BEFORE.search(before) or _TIME_AFTER.match(rest))):
+        return None
+    return f"{hour}:{minutes}", j
 
 
 def _read_number(words, i, text):
@@ -372,10 +410,16 @@ def _read_cents(words, text, at):
 
 
 def format_numbers(text):
-    """Write spoken numbers as digits the way Whisper does: 14th, 4.5%, $20, 2026, 3 pm."""
+    """Write spoken numbers as digits the way Whisper does: 14th, 4.5%, $20, 2026, 3 pm, 10:30."""
     words = list(_NUM_WORD.finditer(text))
     out, pos, i = [], 0, 0
     while i < len(words):
+        clock = _read_time(words, i, text)
+        if clock:
+            out.append(text[pos:words[i].start()] + clock[0])
+            i = clock[1]
+            pos = words[i - 1].end()
+            continue
         value, j, ordinal, scale = _read_number(words, i, text)
         if j == i:
             i += 1

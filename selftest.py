@@ -101,6 +101,36 @@ def _text():
         got = textproc.clean(src, cfg)
         if got != want:
             raise RuntimeError(f"{src!r} -> {got!r}, expected {want!r}")
+    named = {**cfg, "vocabulary": ["Marck", "Wondai"],
+             "replacements": {"mark": "Marck", "open ai": "OpenAI", "clawed": "Claude", "teh": "the"}}
+    names = [  # a dictionary name must not take over the everyday word or the month it sounds like
+        ("Hey Mark, can we mark it off?", "Hey Marck, can we mark it off?"),
+        ("It is due in March, on March 5.", "It is due in March, on March 5."),
+        ("I use open ai and clawed on teh laptop", "I use OpenAI and Claude on the laptop"),
+        ("We stopped at Wandai", "We stopped at Wondai"),
+    ]
+    for src, want in names:
+        got = textproc.clean(src, named)
+        if got != want:
+            raise RuntimeError(f"{src!r} -> {got!r}, expected {want!r}")
+    times = [
+        ("booked for Tuesday the twenty first at ten thirty, so", "Booked for Tuesday the 21st at 10:30, so"),
+        ("it runs from nine fifteen to ten forty five", "It runs from 9:15 to 10:45"),
+        ("call me at two thirty pm", "Call me at 2:30 pm"),
+        ("the seven twenty am flight", "The 7:20 am flight"),
+        ("move the ten thirty meeting to Friday", "Move the 10:30 meeting to Friday"),
+        ("with two forty volt relays", "With two 40 volt relays"),
+        ("an offer of twenty two fifty on orders", "An offer of 22 50 on orders"),
+        ("after two thirty minute calls", "After two 30 minute calls"),
+        ("we got it at four fifty dollars", "We got it at four $50"),
+        ("by ten twenty foot containers", "By 10 20 foot containers"),
+        ("at ten thirty percent", "At 10 30%"),
+        ("around four twenty milliamps", "Around four 20 milliamps"),
+    ]
+    for src, want in times:
+        got = textproc.clean(src, cfg)
+        if got != want:
+            raise RuntimeError(f"{src!r} -> {got!r}, expected {want!r}")
     emails = [
         ("Hey Ben, I need you to look at this for me, thanks.",
          "Hey Ben,\n\nI need you to look at this for me.\n\nThanks,"),
@@ -149,7 +179,7 @@ def _text():
         got = textproc.undo_command(src)
         if got != want:
             raise RuntimeError(f"undo {src!r} -> {got!r}, expected {want!r}")
-    return f"{len(cases)} cleanup cases, {len(fits)} cursor cases, {len(emails)} email cases, {len(edits)} edit cases, {len(undos)} undo cases"
+    return f"{len(cases) + len(names) + len(times)} cleanup cases, {len(fits)} cursor cases, {len(emails)} email cases, {len(edits)} edit cases, {len(undos)} undo cases"
 
 
 def _stats():
