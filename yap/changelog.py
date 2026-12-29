@@ -1,6 +1,13 @@
 """Short release notes shown in the What's new dialog, newest first."""
 
 CHANGES = [
+    ("1.12.0", [
+        "Make minutes with Claude: open a meeting, click the button, and Claude opens with the transcript and your "
+        "instructions. Click Attach, then Send.",
+        "Change what it asks for in Settings, under Meeting recordings.",
+        "Spoken times get a colon (\"at ten thirty\" becomes 10:30), and words like \"mark\" and \"March\" are no "
+        "longer swapped for a similar name in your dictionary.",
+    ]),
     ("1.11.0", [
         "Edit by voice: select text, press Ctrl+Alt+J and say \"make this shorter\". Needs Ollama; see Settings.",
         "Automatic paragraphs: pause after a sentence and Yap starts a new one.",
