@@ -12,8 +12,8 @@ lock = threading.Lock()
 KEEP = {"Forever": 0, "1 year": 365, "90 days": 90, "30 days": 30, "7 days": 7, "Don't save": -1}
 _STAMP = "%Y-%m-%d %H:%M:%S"
 _last_prune = 0.0
-# Log lines from 1.9.2 and earlier that quote what was dictated.
-_LOGGED_TEXT = re.compile(r"\S+ \S+ (?:[\d.]+s audio -> [\d.]+s: |Hand fix spotted: |Scratched )['\"]")
+# Log lines from 1.10.0 and earlier that quote what was dictated.
+_LOGGED_TEXT = re.compile(r"\S+ \S+ (?:[\d.]+s audio -> [\d.]+s: |Hand fix spotted: |Scratched |Learned: )['\"]")
 
 
 def append(raw, text, days):
@@ -54,6 +54,24 @@ def recent(limit=100):
     return items
 
 
+def search(query, limit=100):
+    """(the newest `limit` entries holding every word of `query`, how many match in all). Case doesn't matter."""
+    wanted, found = query.lower().split(), []
+    try:
+        with lock, open(config.HISTORY_PATH, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    item = json.loads(line)
+                    text = item["text"].lower()
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if all(word in text for word in wanted):
+                    found.append(item)
+    except OSError:
+        pass
+    return found[::-1][:limit], len(found)
+
+
 def _cutoff(days):
     return time.strftime(_STAMP, time.localtime(time.time() - days * 86400))
 
@@ -78,16 +96,17 @@ def _stamp(line):
         return ""
 
 
-def _scrub_log():
-    """Take dictated words that older versions logged out of yap.log."""
-    try:
-        with open(config.LOG_PATH, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        kept = [line for line in lines if not _LOGGED_TEXT.match(line)]
-        if len(kept) < len(lines):
-            _write(kept, config.LOG_PATH)
-    except OSError:
-        pass  # in use right now; the next prune tries again
+def scrub_log():
+    """Take dictated words that older versions logged out of yap.log (and yap-legacy.log, from before the rename)."""
+    for path in (config.LOG_PATH, os.path.join(config.DATA_DIR, "yap-legacy.log")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            kept = [line for line in lines if not _LOGGED_TEXT.match(line)]
+            if len(kept) < len(lines):
+                _write(kept, path)
+        except OSError:
+            pass  # missing, or in use right now; the next launch tries again
 
 
 def prune(days):
@@ -98,7 +117,7 @@ def prune(days):
         return 0
     if days < 0:
         return clear()
-    _scrub_log()
+    scrub_log()
     cutoff = _cutoff(days)
     with lock:
         try:
@@ -114,7 +133,7 @@ def prune(days):
 
 
 def clear():
-    _scrub_log()
+    scrub_log()
     with lock:
         try:
             with open(config.HISTORY_PATH, encoding="utf-8") as f:

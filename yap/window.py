@@ -390,6 +390,7 @@ class Window:
         self.update_check_label = None
         self.update_check_message = None
         self.learn_dialog = None
+        self.history_query = ""
         self._ready = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
         self._ready.wait(5)
@@ -1772,8 +1773,7 @@ class Window:
     def _history(self):
         page = self._scroll_area(self.main)
         self._header(page, "Dictation history", "Recent speech converted to text. Copy to reuse it, or use the pencil to fix a mistake and teach Yap.")
-        items = history.recent(100)
-        if not items:
+        if not history.recent(1):
             empty = Card(page, radius=16, pad=(22, 40))
             empty.pack(fill="x", padx=px(36))
             tk.Label(empty.body, text=GLYPH["History"], bg=CARD, fg=FAINT, font=icon_font(26)).pack()
@@ -1783,6 +1783,42 @@ class Window:
                     else f"Hold {hold} in any app and start talking.")
             self._label(empty.body, hint, 9, MUTED).pack()
             return
+        field, entry = self._entry(page, "Search everything you've dictated")
+        field.pack(fill="x", padx=px(36), pady=(0, px(14)))
+        if self.history_query:
+            entry.delete(0, "end")
+            entry.insert(0, self.history_query)
+            entry.configure(fg=TEXT)
+        results = tk.Frame(page, bg=BG)
+        results.pack(fill="x")
+        tk.Frame(page, bg=BG, height=px(30)).pack()
+        waiting = [None]
+
+        def show(limit=100):
+            waiting[0] = None
+            if results.winfo_exists():
+                self._history_results(results, limit, show)
+
+        def typed(_event=None):
+            query = self._entry_value(entry)
+            if query == self.history_query:
+                return
+            self.history_query = query
+            if waiting[0]:
+                self.root.after_cancel(waiting[0])
+            waiting[0] = self.root.after(250, show)  # once typing pauses
+
+        entry.bind("<KeyRelease>", typed)
+        show()
+
+    def _history_results(self, page, limit, show):
+        """List the newest dictations that match the search box, with a button for the ones before them."""
+        for child in page.winfo_children():
+            child.destroy()
+        items, total = history.search(self.history_query, limit)
+        if self.history_query:
+            self._label(page, f"{total:,} match{'' if total == 1 else 'es'}" if total else
+                        "Nothing found. Try fewer words.", 9, MUTED).pack(anchor="w", padx=px(36), pady=(0, px(10)))
         day = None
         for item in items:
             stamp = item.get("t", "")
@@ -1791,7 +1827,9 @@ class Window:
                 self._section(page, label, pady=(0 if day is None else px(14), px(8)))
                 day = stamp[:10]
             self._history_entry(page, item)
-        tk.Frame(page, bg=BG, height=px(30)).pack()
+        if total > len(items):
+            Button(page, "Show more", lambda: show(limit + 100), "secondary", GLYPH["down"], size=9).pack(
+                pady=(px(14), 0))
 
     # ---------------------------------------------------------- stats ----
 

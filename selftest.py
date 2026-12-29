@@ -292,7 +292,7 @@ def _dictate():
         with open(config.LOG_PATH, "a", encoding="utf-8") as f:  # as written by 1.9.2 and earlier
             f.write("2026-01-01 10:00:00 1.0s audio -> 0.5s: 'secret words'\n"
                     "2026-01-01 10:00:01 Hand fix spotted: 'secret' -> 'words'\n"
-                    "2026-01-01 10:00:02 Scratched 'secret words'\n2026-01-01 10:00:03 Model ready\n")
+                    "2026-01-01 10:00:02 Scratched 'secret words'\n2026-01-01 10:00:02 Learned: 'secret' -> 'words'\n2026-01-01 10:00:03 Model ready\n")
         history.clear()
         with open(config.LOG_PATH, encoding="utf-8") as f:
             log = f.read()
@@ -568,6 +568,20 @@ def _junk():
     return "punctuation-only result dropped"
 
 
+def _search():
+    from yap import history
+
+    with _sandbox():
+        for n in range(150):
+            history.append("", f"Note {n} about the {'Pump' if n % 10 == 0 else 'valve'}", 0)
+        (items, total), (everything, count) = history.search("pump NOTE"), history.search("")
+        if total != 15 or items[0]["text"] != "Note 140 about the Pump" or (len(everything), count) != (100, 150):
+            raise RuntimeError(f"found {total}, first {items[:1]}, all {len(everything)} of {count}")
+        if history.search("nothing here") != ([], 0):
+            raise RuntimeError("found something that isn't there")
+    return "every word, any case, newest first, beyond the latest 100"
+
+
 def _model():
     """The real model, in its own process: loading must not freeze this one, and it can be replaced if it dies."""
     from yap.speech import SpeechProcess, SpeechStopped
@@ -621,6 +635,7 @@ def main():
     check("dog", _dog)
     check("monitors", _monitors)
     check("noise", _junk)
+    check("history search", _search)
     check("speech model", _model)
 
     print()

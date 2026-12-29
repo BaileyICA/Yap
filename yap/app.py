@@ -592,7 +592,7 @@ class App:
                 vocabulary.append(written)
                 known.add(written.lower())
         self.update_dictionary(vocabulary, replacements)
-        self.log(f"Learned: {', '.join(f'{h!r} -> {w!r}' for h, w in fixes)}")
+        self.log(f"Learned {len(fixes)} fix(es)")
 
     # ---- tray ----
     def _tray_status(self, color=None, text=None):
@@ -687,7 +687,8 @@ class App:
             os.system(f'notepad.exe "{path}"')
 
     def run(self, show_window=True):
-        threading.Thread(target=self.worker, daemon=True).start()  # first, as the model takes the longest
+        history.scrub_log()  # before anything else writes to the log
+        threading.Thread(target=self.worker, daemon=True).start()  # early, as the model takes the longest
         try:
             history.prune(self.cfg["history_days"])
         except (OSError, ValueError) as e:
