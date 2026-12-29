@@ -15,8 +15,8 @@ TRANSCRIPT = "transcript-for-claude.md"
 INSTRUCTIONS = "instructions-for-claude.md"
 TRACKS = (("microphone.wav", "Microphone"), ("computer.wav", "Computer audio"))
 PHRASE_GAP_S = 1.0  # a pause this long ends a phrase
-MAX_TURN_S = 45     # start a new line, with a new time, at least this often
-MAX_LINK = 2000     # Windows won't open links much longer than this
+MAX_TURN_S = 45     # start a new line, with a new time, at the first sentence that ends after this
+MAX_LINK = 2000     # kept short to be safe; Windows 11 opened links of 30,000 characters
 
 
 class MinutesError(Exception):
@@ -30,20 +30,26 @@ def read_wav(path):
         return np.frombuffer(f.readframes(f.getnframes()), dtype="<i2").astype(np.float32) / 32768
 
 
+def _fits(line, end):
+    """Whether a [start_s, end_s, speaker, text] line can run on to end: a long one stops at a sentence if it can."""
+    finished = line[3].rstrip().endswith((".", "!", "?"))
+    return end - line[0] < (MAX_TURN_S if finished else 2 * MAX_TURN_S)
+
+
 def _turns(tracks):
     """[(start_s, speaker, text)] in the order things were said, from [(speaker, offset_s, words)]."""
     phrases = []
     for speaker, offset, words in tracks:
         last = None
         for start, end, text in words:
-            if last and start + offset - last[1] < PHRASE_GAP_S and end + offset - last[0] < MAX_TURN_S:
+            if last and start + offset - last[1] < PHRASE_GAP_S and _fits(last, end + offset):
                 last[1], last[3] = end + offset, last[3] + text
             else:
                 last = [start + offset, end + offset, speaker, text]
                 phrases.append(last)
     turns = []
     for start, end, speaker, text in sorted(phrases, key=lambda phrase: phrase[0]):
-        if turns and turns[-1][2] == speaker and end - turns[-1][0] < MAX_TURN_S:
+        if turns and turns[-1][2] == speaker and _fits(turns[-1], end):
             turns[-1][1], turns[-1][3] = end, turns[-1][3].rstrip() + " " + text.lstrip()
         else:
             turns.append([start, end, speaker, text])

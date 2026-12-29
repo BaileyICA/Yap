@@ -613,13 +613,13 @@ class Window:
         self._label(parent, text.upper(), 8, FAINT, bold=True).pack(anchor="w", padx=px(38), pady=pady)
 
     def _scroll_area(self, parent):
-        holder = tk.Frame(parent, bg=BG)
+        holder = tk.Frame(parent, bg=parent.cget("bg"))
         holder.pack(fill="both", expand=True)
-        canvas = tk.Canvas(holder, bg=BG, highlightthickness=0, bd=0)
+        canvas = tk.Canvas(holder, bg=parent.cget("bg"), highlightthickness=0, bd=0, width=1, height=1)
         bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview, style="Yap.Vertical.TScrollbar")
         canvas.configure(yscrollcommand=bar.set)
         canvas.pack(side="left", fill="both", expand=True)
-        content = tk.Frame(canvas, bg=BG)
+        content = tk.Frame(canvas, bg=parent.cget("bg"))
         content_id = canvas.create_window((0, 0), window=content, anchor="nw")
 
         def refresh(_event=None):
@@ -1041,15 +1041,18 @@ class Window:
 
         self._label(box, "FILES", 8, FAINT, bold=True).pack(
             anchor="w", pady=(px(18), px(6)))
+        files = self._scroll_area(box)
         for name in sorted(os.listdir(folder)):
             path = os.path.join(folder, name)
             if not name.lower().endswith((".mp4", ".wav", ".txt", ".md")):
                 continue
-            row = Card(box, fill=FIELD, border=BORDER, radius=10, pad=(14, 9))
+            row = Card(files, fill=FIELD, border=BORDER, radius=10, pad=(14, 9))
             row.pack(fill="x", pady=px(3))
             Button(row.body, "Open", lambda p=path: os.startfile(p), "secondary", size=9).pack(side="right")
             self._label(row.body, name, 10, bold=True).pack(side="left")
-            self._label(row.body, f"{os.path.getsize(path) / 1e6:.1f} MB", 9, MUTED).pack(side="left", padx=(px(10), 0))
+            size = os.path.getsize(path)
+            self._label(row.body, f"{size / 1e6:.1f} MB" if size >= 1e5 else f"{size / 1e3:.0f} KB", 9, MUTED).pack(
+                side="left", padx=(px(10), 0))
 
     def _minutes_control(self, parent, folder):
         """The button that hands a meeting to Claude, and how that went."""

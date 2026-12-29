@@ -782,7 +782,7 @@ class App:
                 self.log(f"Meeting transcript written in {time.monotonic() - started:.1f}s")
                 minutes.open_in_claude(path, self.cfg["minutes_prompt"].strip()
                                        or config.DEFAULTS["minutes_prompt"])
-                result = "Opened in Claude. Check it there, then press Send.", True
+                result = "Opened in Claude. Click Attach there, then press Send.", True
             except minutes.MinutesError as e:
                 result = str(e), False
             except SpeechStopped:

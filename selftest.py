@@ -551,6 +551,10 @@ def _minutes():
 
     from yap import minutes
 
+    talk = [(t, t + 0.9, " word." if t in (30, 55) else " word") for t in range(70)]
+    if [round(start) for start, _speaker, _text in minutes._turns([("Microphone", 0, talk)])] != [0, 56]:
+        raise RuntimeError("a long line was not split at the end of a sentence")
+
     said = {"microphone.wav": [(1.0, 1.3, " Hello"), (1.3, 1.6, " open"), (1.6, 1.9, " ai."), (9.0, 9.5, " Agreed.")],
             "computer.wav": [(5.5, 6.0, " Hi"), (6.0, 6.5, " there.")]}
     opened, updates = [], []
@@ -583,7 +587,7 @@ def _minutes():
 
         installed = True
         result = make()
-        if result != (folder, "Opened in Claude. Check it there, then press Send.", True) or updates != [folder, None]:
+        if result != (folder, "Opened in Claude. Click Attach there, then press Send.", True) or updates != [folder, None]:
             raise RuntimeError(f"finished with {result}, updates {updates}")
         path = os.path.join(folder, minutes.TRANSCRIPT)
         with open(path, encoding="utf-8") as f:
