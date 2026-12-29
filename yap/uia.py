@@ -82,6 +82,73 @@ def _pattern_text(element):
     return None
 
 
+def _text(text_range, limit=-1):
+    text = ctypes.c_void_p()
+    _call(text_range, 12, limit, ctypes.byref(text))  # IUIAutomationTextRange::GetText
+    return _bstr(text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _cursor(element, reach):
+    held = []  # everything to release at the end
+
+    def got(obj, index, *args):
+        out = ctypes.c_void_p()
+        _call(obj, index, *args, ctypes.byref(out))
+        if out:
+            held.append(out)
+        return out
+
+    try:
+        pattern = got(element, 16, _TEXT_PATTERN)
+        ranges = pattern and got(pattern, 5)  # IUIAutomationTextPattern::GetSelection
+        if not ranges:
+            return None
+        count = ctypes.c_int()
+        _call(ranges, 3, ctypes.byref(count))
+        if count.value != 1:
+            return None
+        selection, document = got(ranges, 4, 0), got(pattern, 7)
+        moved = ctypes.c_int()
+        around = []
+        for near, far, step in ((0, 1, -reach), (1, 0, reach)):  # endpoints: 0 is a range's start, 1 its end
+            side = got(selection, 3)  # Clone
+            _call(side, 15, far, selection, near)  # MoveEndpointByRange: shrink to that edge of the selection
+            _call(side, 14, near, 0, step, ctypes.byref(moved))  # MoveEndpointByUnit, in characters
+            past = ctypes.c_int()
+            _call(side, 5, near, document, near, ctypes.byref(past))  # CompareEndpoints
+            if past.value * step > 0:  # ran out of this field into the rest of the page
+                _call(side, 15, near, document, near)
+            around.append(_text(side))
+        return around[0], _text(selection, 20000), around[1]
+    finally:
+        for obj in reversed(held):
+            _release(obj)
+
+
+def cursor(reach=60, timeout=0.4):
+    """(text before, selected text, text after) for the focused field, or None if the app doesn't say.
+
+    Runs on its own thread, because a busy app can take seconds to answer.
+    """
+    answer = []
+
+    def ask():
+        element = ctypes.c_void_p()
+        try:
+            _call(_automation(), 8, ctypes.byref(element))
+            if element:
+                answer.append(_cursor(element, reach))
+        except OSError:
+            pass
+        finally:
+            _release(element)
+
+    thread = threading.Thread(target=ask, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return answer[0] if answer else None
+
+
 def focused_text():
     """The whole text of the field that has keyboard focus, with \\n line breaks; None if it can't be read."""
     element = ctypes.c_void_p()

@@ -78,6 +78,11 @@ def _text():
         ("show a list of the drives, motors and sensors", "Show a list of the drives, motors and sensors"),
         ("shopping list of eggs, milk and bread", "Shopping list:\n- Eggs\n- Milk\n- Bread"),
         ("um so, uh, hello there", "So, hello there"),
+        ("can you can you send the, um, the file", "Can you send the file"),
+        ("I want to, I want to go", "I want to go"),
+        ("when I saw it, it was gone and gone and gone", "When I saw it, it was gone and gone and gone"),
+        ("I think that that is very very good", "I think that that is very very good"),
+        ("click on it it should open, and if you can you can go", "Click on it it should open, and if you can you can go"),
         ("meet tuesday, scratch that, meet friday", "Meet friday"),
         ("Hi. Meet Tuesday. Scratch that. Meet Friday.", "Hi. Meet Friday."),
         ("can you delete that file for me?", "Can you delete that file for me?"),
@@ -109,6 +114,22 @@ def _text():
         got = textproc.format_email(src)
         if got != want:
             raise RuntimeError(f"email {src!r} -> {got!r}, expected {want!r}")
+    fits = [  # (dictation, before the cursor, after it, wanted)
+        ("Because it works.", "I like it", "", " because it works."),
+        ("Because it works.", "I like it. ", "", "Because it works."),
+        ("The next one.", "Done.", "", " The next one."),
+        ("Sarah is here.", "I think", "", " Sarah is here."),  # could be a name, so it keeps its capital
+        ("I went.", "and ", "", "I went."),
+        ("The red.", "I like ", "car a lot", "the red "),
+        ("Hello.", "Hi Ben,\n", "", "Hello."),
+        ("Hello.", "", "", "Hello."),
+        ("The file.", "PS C:\\> ", "", "The file."),
+        ("The file.", None, "", "The file."),
+    ]
+    for src, before, after, want in fits:
+        got = textproc.fit(src, before, after)
+        if got != want:
+            raise RuntimeError(f"fit {src!r} after {before!r} -> {got!r}, expected {want!r}")
     said = "Ask cloud about it."
     edits = [  # (field after paste, field now, user's version of the dictation)
         ("Hi. Ask cloud about it. Bye", "Hi. Ask Claude about it. Bye", "Ask Claude about it."),
@@ -128,7 +149,7 @@ def _text():
         got = textproc.undo_command(src)
         if got != want:
             raise RuntimeError(f"undo {src!r} -> {got!r}, expected {want!r}")
-    return f"{len(cases)} cleanup cases, {len(emails)} email cases, {len(edits)} edit cases, {len(undos)} undo cases"
+    return f"{len(cases)} cleanup cases, {len(fits)} cursor cases, {len(emails)} email cases, {len(edits)} edit cases, {len(undos)} undo cases"
 
 
 def _stats():
@@ -208,7 +229,7 @@ def _dictation(transcribe, insert, live_words=False, load=None):
     with _sandbox(), mock.patch.object(app, "Overlay", _Pill), mock.patch.object(app, "insert", insert), \
             mock.patch.object(app.keyboard, "send"):
         a = app.App()
-        a.cfg.update(learn_hand_fixes=False, email_formatting=False, live_words=live_words)
+        a.cfg.update(learn_hand_fixes=False, fit_cursor=False, email_formatting=False, live_words=live_words)
         a.recorder = SimpleNamespace(start=lambda: None, stop=lambda: np.zeros(16000, dtype=np.float32),
                                      tail=lambda _seconds: (np.zeros(8000, dtype=np.float32), False))
         a.tr = SimpleNamespace(load=load or (lambda: None), device="cpu", transcribe=transcribe)
@@ -562,10 +583,59 @@ def _junk():
     from yap.transcribe import Transcriber
 
     tr = Transcriber(config.DEFAULTS)
-    tr.model = SimpleNamespace(recognize=lambda _audio: "-.")
+    heard = SimpleNamespace(text="-.", tokens=["-", "."], timestamps=[0.1, 0.2])
+    tr.model = SimpleNamespace(with_timestamps=lambda: SimpleNamespace(recognize=lambda _audio: heard))
     if out := tr.transcribe(np.zeros(16000, dtype=np.float32)):
         raise RuntimeError(f"punctuation on its own was typed: {out!r}")
     return "punctuation-only result dropped"
+
+
+def _paragraph_breaks():
+    """A pause after a finished sentence starts a paragraph; one mid-sentence, or after a few words, doesn't."""
+    from yap.transcribe import Transcriber
+
+    def said(*sentences):
+        tokens, times, at = [], [], 0.0
+        for sentence, pause in sentences:
+            for word in sentence.split():
+                stop = word[-1] in ".?!"
+                tokens += [" " + word.rstrip(".?!")] + [word[-1]] * stop
+                times += [at] + [at + 0.1] * stop
+                at += 0.3
+            at += pause
+        tr = Transcriber(config.DEFAULTS)
+        result = SimpleNamespace(text=" ".join(s for s, _ in sentences), tokens=tokens, timestamps=times)
+        tr.model = SimpleNamespace(with_timestamps=lambda: SimpleNamespace(recognize=lambda _audio: result))
+        return tr.transcribe(np.zeros(16000 * 20, dtype=np.float32))
+
+    long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen."
+    for sentences, breaks in ((((long, 2), ("and then this one here.", 0)), 1),
+                              (((long, 0.3), ("and then this one here.", 0)), 0),
+                              (((long[:-1], 2), ("and then this one here.", 0)), 0),
+                              ((("just a second.", 2), (long, 0)), 0)):
+        out = said(*sentences)
+        if out.count("\n\n") != breaks or out.split() != " ".join(s for s, _ in sentences).split():
+            raise RuntimeError(f"expected {breaks} breaks: {out!r}")
+    # The model stamps the last word and full stop late; the sound says how long the pause really was.
+    from yap.transcribe import _fit_pauses
+    hiss = np.random.default_rng(0).normal(0, 0.001, 16000 * 8).astype(np.float32)
+    hiss[:16000 * 3] *= 100
+    hiss[int(16000 * 4.5):] *= 100
+    fitted = _fit_pauses([(1.0, 1.4, " one"), (2.9, 4.0, " two."), (4.4, 4.8, " three")], hiss)
+    if [round(t, 1) for word in fitted for t in word[:2]] != [1.0, 1.4, 2.9, 3.0, 4.5, 4.8]:
+        raise RuntimeError(f"pause edges not found in the sound: {fitted}")
+    pasted = []
+    for on, want in ((True, "First part.\n\nSecond part."), (False, "First part. Second part.")):
+        from yap import apps
+        with _dictation(lambda _audio: "First part.\n\nSecond part.", lambda text, _method: pasted.append(text)) as a, \
+                mock.patch.object(apps, "foreground", lambda: ("notepad.exe", "")) as _:
+            a.cfg["auto_paragraphs"] = on
+            a.start_rec("hold")
+            a.stop_rec()
+            _wait(lambda: a.state == "idle", "the dictation")
+        if pasted.pop() != want:
+            raise RuntimeError(f"wrong paragraphs with the setting {on}")
+    return "after a finished sentence and a pause, never mid-sentence, off when turned off"
 
 
 def _search():
@@ -580,6 +650,60 @@ def _search():
         if history.search("nothing here") != ([], 0):
             raise RuntimeError("found something that isn't there")
     return "every word, any case, newest first, beyond the latest 100"
+
+
+def _voice_edit():
+    """The selection is replaced, or left alone with a reason; never pasted over something else."""
+    from yap import app, apps, history, inputwatch, llm, uia
+
+    pasted, copied, asked = [], [], []
+    selection, window, program = ["  the long version\n"], [1], ["notepad.exe"]
+
+    def chat(_cfg, _system, text, _timeout, _examples):
+        asked.append(text)
+        if not asked[1:]:
+            return '"Short."'
+        window[0] += switch
+        if missing:
+            raise llm.Unavailable("Ollama isn't running")
+        return "Here is the shorter text:\n\nShort.\n\nSincerely,\n[Your Name]"
+
+    switch, missing = 0, False
+    with _dictation(lambda _audio: "Make this shorter.", lambda text, _method: pasted.append(text)) as a, \
+            mock.patch.object(llm, "chat", chat), mock.patch.object(llm, "warm_up", lambda _cfg: None), \
+            mock.patch.object(uia, "cursor", lambda: ("", selection[0], "")), \
+            mock.patch.object(inputwatch, "foreground", lambda: window[0]), \
+            mock.patch.object(apps, "foreground", lambda: (program[0], "")), \
+            mock.patch.object(app.pyperclip, "copy", copied.append):
+        def edit(want):
+            a.on_edit()
+            if a.state != "recording":
+                raise RuntimeError(f"the shortcut left state {a.state}")
+            a.on_edit()
+            _wait(lambda: a.state == "idle", "the edit")
+            if a.overlay.shown != want:
+                raise RuntimeError(f"pill showed {a.overlay.shown!r}, expected {want!r}")
+
+        edit("Edited")
+        edit("Edited")
+        if pasted != ["  Short.\n"] * 2 or "Make this shorter." not in asked[0] or "long version" not in asked[0]:
+            raise RuntimeError(f"pasted {pasted} after asking {asked}")
+        if history.recent()[0]["text"] != "Short.":
+            raise RuntimeError("the edit isn't in the history")
+        switch = 1
+        edit("Copied, press Ctrl+V")
+        switch, missing = 0, True
+        edit("Ollama isn't running")
+        selection[0] = ""
+        edit("Select text first")
+        program[0] = "WindowsTerminal.exe"
+        edit("Can't edit here")
+        a.start_rec("hold")
+        a.stop_rec()
+        _wait(lambda: a.state == "idle", "a normal dictation")
+    if pasted[2:] != ["Make this shorter."] or copied != ["  Short.\n"]:
+        raise RuntimeError(f"pasted {pasted}, copied {copied}")
+    return "replaced, copied if the window changed, and left alone with a reason otherwise"
 
 
 def _model():
@@ -635,7 +759,9 @@ def main():
     check("dog", _dog)
     check("monitors", _monitors)
     check("noise", _junk)
+    check("paragraphs", _paragraph_breaks)
     check("history search", _search)
+    check("editing by voice", _voice_edit)
     check("speech model", _model)
 
     print()

@@ -30,6 +30,24 @@ def erase(count):
         time.sleep(0.002)
 
 
+def copy_selection():
+    """The selected text, read with Ctrl+C, leaving the clipboard as it was. "" if nothing was copied."""
+    wait_for_modifiers_release()
+    old = clipboard.save()
+    before = clipboard.sequence()
+    keyboard.send("ctrl+c")
+    deadline = time.time() + 0.6
+    while clipboard.sequence() == before and time.time() < deadline:
+        time.sleep(0.02)
+    if clipboard.sequence() == before:
+        return ""
+    time.sleep(0.05)  # some apps fill in the formats one at a time
+    try:
+        return pyperclip.paste().replace("\r\n", "\n")
+    finally:
+        clipboard.restore(old)
+
+
 def insert(text, method="paste"):
     if not text:
         return

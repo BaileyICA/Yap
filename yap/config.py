@@ -29,6 +29,8 @@ DEFAULTS = {
     "tap_max_seconds": 0.3,     # a press shorter than this counts as a tap
     # Extra single-shortcut alternative: press once to start hands-free, again to stop.
     "toggle_hotkey": "ctrl+alt+space",
+    # Select text, press this, say how to change it ("make this shorter"), press it again. Needs Ollama.
+    "edit_hotkey": "ctrl+alt+j",
     "cancel_key": "esc",
     # Microphone name from Settings; "" uses the Windows default input.
     "microphone": "",
@@ -48,6 +50,14 @@ DEFAULTS = {
     "insert_method": "paste",
     "add_trailing_space": False,
     "remove_fillers": True,
+    # "can you can you send the the file" -> "can you send the file".
+    "remove_repeats": True,
+    # Start a new paragraph where a sentence is followed by a pause of at least paragraph_pause seconds.
+    # Never in terminals or with insert_method "type", where a line break could press Enter.
+    "auto_paragraphs": True,
+    "paragraph_pause": 1.2,
+    # Look at the text around the cursor: add a missing space, and use a small letter mid-sentence.
+    "fit_cursor": True,
     # Write spoken numbers as digits: "four and a half percent" -> "4.5%", "the fourteenth" -> "the 14th".
     "numbers_as_digits": True,
     # In email apps, lay dictation out as an email: "Hey Ben," / body / "Thanks," on their own lines.
@@ -75,6 +85,7 @@ DEFAULTS = {
     # Say the phrase, get the expansion. Example: "my email" -> your address.
     "snippets": {},
     # Optional local LLM cleanup via Ollama (https://ollama.com). Free, offline.
+    # Editing by voice uses the same url and model, whether or not this clean-up is enabled.
     "polish": {
         "enabled": False,
         "url": "http://localhost:11434",

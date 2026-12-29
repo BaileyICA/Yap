@@ -4,6 +4,10 @@ import os
 import re
 from ctypes import wintypes
 
+# Command-line windows: a pasted line break can run a command, and Ctrl+C stops a program.
+TERMINALS = ("windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+             "wezterm-gui.exe", "alacritty.exe", "mintty.exe", "putty.exe", "kitty.exe")
+
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _user32.GetForegroundWindow.restype = wintypes.HWND

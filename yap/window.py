@@ -12,7 +12,7 @@ from tkinter import font as tkfont, messagebox, ttk
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
-from . import audio, autostart, changelog, config, history, stats, textproc, updater
+from . import audio, autostart, changelog, config, history, llm, stats, textproc, updater
 from .branding import BRAND_NAVY, icon as yap_icon
 from .meetings import (add_folder, delete_meeting, list_folders, list_meetings, load_meeting, monitors,
                        remove_folder, set_group)
@@ -391,6 +391,8 @@ class Window:
         self.update_check_message = None
         self.learn_dialog = None
         self.history_query = ""
+        self.ai_row = None
+        self.ai_status = None  # what llm.status() said last, or how a download is going
         self._ready = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
         self._ready.wait(5)
@@ -1201,15 +1203,16 @@ class Window:
         self._setting_row(card, "Speaking visual", "The pill shown near the bottom of your screen.",
                           self._overlay_style_control)
         self._divider(card)
-        self.live_var = tk.BooleanVar(self.root, value=self.app.cfg["live_words"])
-        self._setting_row(card, "Live words", "Show what you're saying above the visual while you talk.",
-                          lambda parent: Switch(parent, self.live_var, self._set_live_words))
-        self._divider(card)
-        self.email_var = tk.BooleanVar(self.root, value=self.app.cfg["email_formatting"])
-        self._setting_row(card, "Format emails", "In Outlook, Gmail and other mail apps, put the greeting "
-                                                 "and sign-off on their own lines.",
-                          lambda parent: Switch(parent, self.email_var, self._set_email_formatting))
-        self._divider(card)
+        for name, title, subtitle in (
+                ("live_words", "Live words", "Show what you're saying above the visual while you talk."),
+                ("auto_paragraphs", "Automatic paragraphs", "Start a new paragraph when you pause after a sentence."),
+                ("fit_cursor", "Fit text to the cursor", "Add a missing space, and use a small letter when you "
+                                                         "carry on a sentence."),
+                ("remove_repeats", "Remove repeated words", "Turn \"can you can you\" into \"can you\"."),
+                ("email_formatting", "Format emails", "In Outlook, Gmail and other mail apps, put the greeting "
+                                                      "and sign-off on their own lines.")):
+            self._setting_row(card, title, subtitle, lambda parent, name=name: self._option_switch(parent, name))
+            self._divider(card)
         self.learn_var = tk.BooleanVar(self.root, value=self.app.cfg["learn_hand_fixes"])
         self._setting_row(card, "Learn from your fixes", "When you correct a dictation by hand, offer to add "
                                                          "the fix to your dictionary.",
@@ -1225,6 +1228,16 @@ class Window:
         self._setting_row(card, "Advanced", "Snippets, language, AI polish and more. Restart to apply.",
                           lambda parent: Button(parent, "Edit config.json", lambda: os.startfile(config.CONFIG_PATH),
                                                 "secondary", GLYPH["edit"], size=9))
+
+        self._section(page, "Edit by voice")
+        editing = self._settings_card(page)
+        self._setting_row(editing, "Shortcut", "Select text, press this, say \"make this shorter\", press it again.",
+                          lambda parent: self._keybind_control(parent, "edit_hotkey"))
+        self._divider(editing)
+        self.ai_row = tk.Frame(editing, bg=CARD)
+        self.ai_row.pack(fill="x")
+        self._paint_ai()
+        self._check_ai()
 
         self._section(page, "Dictionary")
         dictionary = self._settings_card(page)
@@ -1415,7 +1428,7 @@ class Window:
                 capture["finished"] = True
                 chord = "+".join(capture["keys"])
                 canonical = lambda value: {self._canonical_key(part) for part in value.split("+")}
-                for key_name in ("hold_hotkey", "toggle_hotkey", "cancel_key"):
+                for key_name in ("hold_hotkey", "toggle_hotkey", "edit_hotkey", "cancel_key"):
                     if key_name != setting and canonical(self.app.cfg[key_name]) == canonical(chord):
                         messagebox.showerror("Shortcut already in use",
                                              "Choose a shortcut that is different from the other actions.",
@@ -1603,19 +1616,65 @@ class Window:
             name = name.split(" ", 1)[1]
         return {"win": "windows", "escape": "esc"}.get(name, name)
 
-    def _set_live_words(self, on):
-        try:
-            self.app.set_live_words(on)
-        except (OSError, ValueError, TypeError) as exc:
-            messagebox.showerror("Could not save setting", str(exc), parent=self.root)
-            self.live_var.set(self.app.cfg["live_words"])
+    def _option_switch(self, parent, name):
+        var = tk.BooleanVar(self.root, value=self.app.cfg[name])
 
-    def _set_email_formatting(self, on):
-        try:
-            self.app.set_email_formatting(on)
-        except (OSError, ValueError, TypeError) as exc:
-            messagebox.showerror("Could not save setting", str(exc), parent=self.root)
-            self.email_var.set(self.app.cfg["email_formatting"])
+        def changed(on):
+            try:
+                self.app.set_option(name, on)
+            except (OSError, ValueError, TypeError) as exc:
+                messagebox.showerror("Could not save setting", str(exc), parent=self.root)
+                var.set(self.app.cfg[name])
+
+        return Switch(parent, var, changed)
+
+    # ---- the language model behind editing by voice ----
+    def _check_ai(self):
+        """Ask Ollama how it's doing without holding up the window."""
+        def look():
+            self.commands.put(("ai", llm.status(self.app.cfg)))
+
+        threading.Thread(target=look, daemon=True).start()
+
+    def _paint_ai(self):
+        row = self.ai_row
+        if row is None or not row.winfo_exists():
+            return
+        for child in row.winfo_children():
+            child.destroy()
+        model = self.app.cfg["polish"]["model"]
+        text, label, action = {
+            "ready": (f"Ready. {model} runs on this PC, so your text stays here.", None, None),
+            "no model": (f"One more step: download the AI model, {model} (about 2 GB).", "Download", self._pull_ai),
+            "no ollama": ("Needs Ollama, a free app that runs AI on this PC. Install it, then check again.",
+                          "Get Ollama", lambda: os.startfile(llm.DOWNLOAD_PAGE)),
+        }.get(self.ai_status, (self.ai_status or "Checking...", None, None))
+        if self.ai_status == "no ollama":
+            Button(row, "Check again", self._check_ai, "secondary", GLYPH["retry"], size=9).pack(side="right",
+                                                                                              padx=(px(8), 0))
+        if label:
+            Button(row, label, action, "secondary", GLYPH["download"], size=9).pack(side="right")
+        self._label(row, "AI model", 10, bold=True).pack(anchor="w")
+        self._label(row, text, 9, MUTED, wrap=True).pack(anchor="w", fill="x", pady=(px(1), 0))
+
+    def _pull_ai(self):
+        self.commands.put(("ai", "Downloading..."))
+        shown = [-1]
+
+        def progress(fraction):
+            if (percent := int(fraction * 100)) != shown[0]:
+                shown[0] = percent
+                self.commands.put(("ai", f"Downloading... {percent}%"))
+
+        def run():
+            try:
+                llm.pull(self.app.cfg, progress)
+                self.commands.put(("ai", llm.status(self.app.cfg)))
+            except Exception as e:  # noqa: BLE001
+                self.app.log(f"AI model download failed: {type(e).__name__}: {e}")
+                self.commands.put(("ai", "The download failed. Open Settings again to retry."))
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _set_learn_hand_fixes(self, on):
         try:
@@ -2103,6 +2162,9 @@ class Window:
                     self._paint_update()
                     if self.page == "Settings":
                         changed = True  # show or hide the "Update to" button
+                elif cmd == "ai":
+                    self.ai_status = payload
+                    self._paint_ai()
                 elif cmd == "update_checked":
                     self.update_check_message = payload
                     label = self.update_check_label

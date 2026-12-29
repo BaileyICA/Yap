@@ -1,3 +1,4 @@
+import bisect
 import contextlib
 import os
 import re
@@ -41,6 +42,45 @@ _HALLUCINATIONS = {
 _PARAKEET_MAX_CLIP_S = 90
 # Parakeet's encoder emits one step per 80 ms, so a word's last token is at least this long.
 _PARAKEET_STEP_S = 0.08
+_PARAGRAPH_MIN_WORDS = 15
+
+
+def _paragraphs(units, pause):
+    """Join [(start_s, end_s, text)] into text, with a blank line where a finished sentence is followed by a pause."""
+    out, words = [], 0
+    left = sum(len(text.split()) for _start, _end, text in units)
+    last_end = last_text = None
+    for start, end, text in units:
+        if out:
+            # Stopping to think after a few words isn't a new paragraph.
+            new = (start - last_end >= pause and last_text.rstrip("\"'”’)").endswith((".", "!", "?"))
+                   and words >= _PARAGRAPH_MIN_WORDS and left >= 4)
+            out.append("\n\n" if new else " ")
+            words = 0 if new else words
+        out.append(text)
+        count = len(text.split())
+        words, left = words + count, left - count
+        last_end, last_text = end, text
+    return "".join(out)
+
+
+def _fit_pauses(words, audio):
+    """Move word times to the edges of the pauses in the sound.
+
+    Parakeet stamps the last word before a pause, and its full stop, up to a second late.
+    """
+    frames = audio[:len(audio) // 320 * 320].reshape(-1, 320)  # 20 ms each
+    level = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 3e-4)
+    low, high = np.percentile(level, [10, 95])
+    quiet = np.concatenate([[0], level < low + 0.35 * (high - low), [0]])
+    edges = np.flatnonzero(np.diff(quiet)) / 50
+    starts, words = [word[0] for word in words], list(words)
+    for begin, finish in zip(edges[::2].tolist(), edges[1::2].tolist()):
+        after = bisect.bisect(starts, (begin + finish) / 2)
+        if finish - begin >= 0.5 and 0 < after < len(words):
+            words[after - 1] = (words[after - 1][0], begin, words[after - 1][2])
+            words[after] = (finish, *words[after][1:])
+    return words
 
 
 class Transcriber:
@@ -89,13 +129,24 @@ class Transcriber:
             self._stages.append((name, time.monotonic() - started))
 
     def transcribe(self, audio):
+        """What was said, with a blank line wherever a longer pause suggests a new paragraph."""
+        pause = self.cfg["paragraph_pause"]
         with self._lock:
             if self.engine == "whisper":
-                text = " ".join(s.text.strip() for s in self._whisper_segments(audio)).strip()
-            elif len(audio) > 16000 * _PARAKEET_MAX_CLIP_S:
-                text = " ".join(s.text.strip() for s in self._parakeet_vad().recognize(audio)).strip()
+                text = _paragraphs([(s.start, s.end, s.text.strip()) for s in self._whisper_segments(audio)], pause)
             else:
-                text = self.model.recognize(audio).strip()
+                if len(audio) > 16000 * _PARAKEET_MAX_CLIP_S:
+                    segments = list(self._parakeet_vad().recognize(audio))
+                    text = " ".join(s.text.strip() for s in segments)
+                    words = [word for s in segments for word in self._token_words(s, s.start)]
+                else:
+                    result = self.model.with_timestamps().recognize(audio)
+                    text, words = result.text, self._token_words(result)
+                parts = text.split()
+                if len(parts) == len(words):  # the times can only be trusted if they line up with the text
+                    words = _fit_pauses(words, audio)
+                    text = _paragraphs([(start, end, part) for (start, end, _), part in zip(words, parts)], pause)
+            text = text.strip()
         if not re.search(r"\w", text) or (len(audio) < 16000 * 2 and text.lower() in _HALLUCINATIONS):
             return ""  # a breath or click can come back as "-."
         return text
@@ -178,23 +229,21 @@ class Transcriber:
                                                batch_size=4).with_timestamps()
         return self.vad
 
-    def _parakeet_words(self, audio):
+    @staticmethod
+    def _token_words(result, offset=0.0):
+        """[(start_s, end_s, text)] per word from a timestamped result's tokens."""
         words = []
-        for seg in self._parakeet_vad().recognize(audio):
-            if not seg.tokens:
-                continue
-            current = None
-            for token, at in zip(seg.tokens, seg.timestamps or [0.0] * len(seg.tokens)):
-                at = seg.start + at
-                if current is None or token.startswith(" "):
-                    if current:
-                        words.append(tuple(current))
-                    current = [at, at + _PARAKEET_STEP_S, " " + token.lstrip()]
-                else:
-                    current[1] = at + _PARAKEET_STEP_S
-                    current[2] += token
-            if current:
-                words.append(tuple(current))
+        for token, at in zip(result.tokens or [], result.timestamps or []):
+            at += offset
+            if not words or token.startswith(" "):
+                words.append([at, at + _PARAKEET_STEP_S, " " + token.lstrip()])
+            else:
+                words[-1][1] = at + _PARAKEET_STEP_S
+                words[-1][2] += token
+        return [tuple(word) for word in words]
+
+    def _parakeet_words(self, audio):
+        words = [word for seg in self._parakeet_vad().recognize(audio) for word in self._token_words(seg, seg.start)]
         # A word ends by the time the next one starts.
         limits = [w[0] for w in words[1:]] + [len(audio) / 16000]
         return [(start, min(end, limit), text) for (start, end, text), limit in zip(words, limits)]

@@ -273,7 +273,7 @@ class Overlay:
                 cv.itemconfig(dot, fill=main_c[i % len(main_c)])
             if kind == "listening":
                 cv.itemconfig(label, text="")
-                cv.itemconfig(caption, text="hands-free" if "hands-free" in text else "")
+                cv.itemconfig(caption, text=next((c for c in ("hands-free", "edit") if c in text), ""))
             else:
                 cv.itemconfig(label, text=text, fill=main_c[0])
                 cv.itemconfig(caption, text="")

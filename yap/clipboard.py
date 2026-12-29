@@ -33,6 +33,11 @@ _HANDLE_FORMATS = {2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E}
 _SYNTHESIZED = {1, 7, 16}  # CF_TEXT, CF_OEMTEXT, CF_LOCALE: Windows derives them from CF_UNICODETEXT
 
 
+def sequence():
+    """A number that changes whenever anything is put on the clipboard."""
+    return _user32.GetClipboardSequenceNumber()
+
+
 def _open():
     for _ in range(20):  # another app may be holding the clipboard for a moment
         if _user32.OpenClipboard(None):

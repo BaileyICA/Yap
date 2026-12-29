@@ -44,6 +44,7 @@ To enable an NVIDIA GPU when running from source, swap ONNX Runtime for its CUDA
 | Hands-free start | **Double-tap** `Ctrl + Win` |
 | Hands-free stop | **Double-tap** `Ctrl + Win` again |
 | Hands-free (alternative) | `Ctrl + Alt + Space` toggles it |
+| Edit selected text | `Ctrl + Alt + J`, say the change, then `Ctrl + Alt + J` again |
 | Cancel | `Esc` while recording |
 
 The shortcuts work while the speech model is still loading: talk straight away and Yap types it once the model is ready. If you've switched windows by then, the text goes on the clipboard instead.
@@ -51,6 +52,14 @@ The shortcuts work while the speech model is still loading: talk straight away a
 Voice commands: "new line", "new paragraph", "scratch that" (drops what you just said in that sentence).
 
 Start a dictation with **"scratch that"** (or "delete that" / "undo that") to remove the previous dictation from the app you're typing in; say it again to remove the one before. Anything after it is typed as usual ("scratch that, meet on Friday"). For safety Yap only removes text while the same window is in front and nothing has been typed or clicked since that dictation; otherwise it shows "Nothing to scratch" and leaves the text alone.
+
+Pause for a bit over a second after a sentence and Yap starts a new paragraph. It never does this in a terminal, where a line break could run a command. Yap also looks at the text around your cursor, so a dictation gets a space before it when it needs one and a small letter when it carries on a sentence. Some apps don't let Yap see that text; there it only does this straight after another dictation. Words said twice by accident ("can you can you") are written once. Each of these has a switch in **Settings**.
+
+### Editing by voice
+
+Select some text, press `Ctrl + Alt + J`, say how to change it ("make this shorter", "turn this into bullet points", "make it friendlier") and press `Ctrl + Alt + J` again. The new version replaces the selection; `Ctrl + Z` brings the old one back. If you click or type while it's working, the result goes on the clipboard instead.
+
+This uses a language model that runs on your PC through [Ollama](https://ollama.com), a free app. **Settings → Edit by voice** shows whether it's installed and downloads the model (about 2 GB). To use a different model, change `polish` → `model` in `config.json`.
 
 In email apps (Outlook, Gmail, Thunderbird, …) Yap lays dictation out as an email. Saying "hey Ben, I need you to look at this for me, thanks" gives:
 
@@ -81,6 +90,9 @@ Open **Yap → Settings → Speech model** to choose the speech engine, where to
 - `insert_method` — `paste` (fast) or `type`
 - `email_formatting` / `email_apps` — email layout on or off, and where it applies: a program (`"outlook.exe"`) or a word in the window title (`"Gmail"`, which covers Gmail in any browser)
 - `check_for_updates` — look for new releases on GitHub (also in Settings)
+- `auto_paragraphs` / `paragraph_pause` — new paragraph after a finished sentence and a pause this long, in seconds (`1.2`)
+- `fit_cursor` — match spacing and capitals to the text around the cursor
+- `remove_repeats` — drop words said twice by accident
 - `overlay_style` — speaking visual: `dog`, `bars`, `wave`, `orb`, or `dots` (also in Settings)
 - `live_words` — show the words above the visual while you talk (also in Settings); the pasted text is transcribed again from the whole recording, so it can differ slightly
 - `polish` — optional AI rewrite (grammar, self-corrections, tone) using a free local LLM through [Ollama](https://ollama.com): install it, `ollama pull llama3.2:3b`, set `"enabled": true`

@@ -8,16 +8,18 @@ import winsound
 import keyboard
 import pyperclip
 import pystray
-from . import apps, autostart, config, history, inputwatch, stats, textproc, uia, updater
+from . import apps, autostart, config, history, inputwatch, llm, stats, textproc, uia, updater
 from .audio import Recorder, SAMPLE_RATE
 from .branding import icon as _icon
-from .inject import erase, insert
+from .inject import copy_selection, erase, insert
 from .overlay import Overlay
 from .speech import SpeechProcess, SpeechStopped
 from .meetings import MeetingCapture
 from .window import Window
 
 
+MAX_EDIT_CHARS = 6000  # about what the local language model can take in one go
+_COPIED = "Copied, press Ctrl+V"
 LIVE_SECONDS = 12  # live words re-read this much audio each time: about two lines of speech
 
 
@@ -62,6 +64,7 @@ class App:
         self.tr = SpeechProcess(self.cfg, log=self.log)
         self.hold = _combo(self.cfg["hold_hotkey"])
         self.toggle = _combo(self.cfg["toggle_hotkey"])
+        self.edit = _combo(self.cfg["edit_hotkey"])
         self.cancel = _combo(self.cfg["cancel_key"])
         self.down = set()
         self.last_down = 0.0  # when a key last went down
@@ -79,7 +82,8 @@ class App:
         self.tray = None
         self.window = None
         self.key_capture_callback = None
-        self.toggle_hotkey_id = None
+        self.hotkey_ids = {}  # setting name -> the registered shortcut
+        self.editing = False  # the current recording is an instruction for the selected text
         self.meeting_capture = None
         self.model_ready = threading.Event()
         self.model_error = None
@@ -104,10 +108,14 @@ class App:
             pass
 
     # ---- recording control (called from keyboard hook thread; keep it fast) ----
+    def _hotkey_presses(self, via):
+        return _typing_keys({"hold": self.hold, "toggle": self.toggle, "edit": self.edit}[via])
+
     def start_rec(self, mode, via="hold"):
         if self.state not in ("loading", "idle", "busy") or self.model_error or not self.enabled:
             return
-        self.rec_allowance = _typing_keys(self.hold if via == "hold" else self.toggle)
+        self.rec_allowance = self._hotkey_presses(via)
+        self.editing = via == "edit"
         try:
             self.recorder.start()
         except Exception as e:  # noqa: BLE001
@@ -117,7 +125,8 @@ class App:
             return
         with self.state_lock:
             self.state, self.mode, self.t0 = "recording", mode, time.time()
-        self.overlay.show("listening", "Listening..." if mode == "hold" else "Listening (hands-free)")
+        self.overlay.show("listening", "Listening (edit)" if self.editing
+                          else "Listening..." if mode == "hold" else "Listening (hands-free)")
         self._tray_status()
         self._beep(880)
         if self.cfg["live_words"]:
@@ -147,7 +156,7 @@ class App:
         if self.state != "recording":
             return
         if via:
-            self.rec_allowance += _typing_keys(self.hold if via == "hold" else self.toggle)
+            self.rec_allowance += self._hotkey_presses(via)
         try:
             audio = self.recorder.stop()
         except Exception as e:  # noqa: BLE001  # mic unplugged mid-recording: don't stay stuck "recording"
@@ -160,7 +169,8 @@ class App:
             loading = not self.model_ready.is_set()
             if keep:
                 # Loading can take long enough to switch windows, so remember where this was meant to go.
-                self.jobs.put((audio, self.rec_allowance, inputwatch.foreground() if loading else None))
+                self.jobs.put((audio, self.rec_allowance, inputwatch.foreground() if loading else None,
+                               self.editing))
             # An earlier dictation can still be in progress when this one is thrown away.
             self.state = ("busy" if self.jobs.unfinished_tasks
                           else "loading" if loading or self.model_error else "idle")
@@ -274,26 +284,41 @@ class App:
         elif self.state in ("loading", "idle", "busy"):
             self.start_rec("toggle", via="toggle")
 
+    def on_edit(self):
+        """Start or finish saying how to change the selected text."""
+        if self.state == "recording":
+            self.stop_rec(via="edit")
+        elif self.state in ("loading", "idle", "busy"):
+            self.start_rec("toggle", via="edit")
+            if self.state == "recording":
+                threading.Thread(target=llm.warm_up, args=(self.cfg,), daemon=True).start()
+
+    def _add_hotkeys(self):
+        for setting, action in (("toggle_hotkey", self.on_toggle), ("edit_hotkey", self.on_edit)):
+            if setting not in self.hotkey_ids:
+                self.hotkey_ids[setting] = keyboard.add_hotkey(self.cfg[setting], action)
+
+    def _remove_hotkeys(self):
+        while self.hotkey_ids:
+            keyboard.remove_hotkey(self.hotkey_ids.popitem()[1])
+
     def begin_key_capture(self, callback):
         """Temporarily route the global keyboard hook to the shortcut recorder."""
         self.key_capture_callback = callback
         self.down.clear()
         self.combo_active = False
-        if self.toggle_hotkey_id is not None:
-            keyboard.remove_hotkey(self.toggle_hotkey_id)
-            self.toggle_hotkey_id = None
+        self._remove_hotkeys()
 
     def end_key_capture(self):
         self.key_capture_callback = None
         self.down.clear()
         self.combo_active = False
-        if self.toggle_hotkey_id is None:
-            self.toggle_hotkey_id = keyboard.add_hotkey(self.cfg["toggle_hotkey"], self.on_toggle)
+        self._add_hotkeys()
 
     def set_keybind(self, setting, hotkey):
-        if setting not in ("hold_hotkey", "toggle_hotkey", "cancel_key"):
+        if setting not in ("hold_hotkey", "toggle_hotkey", "edit_hotkey", "cancel_key"):
             raise ValueError("Unknown shortcut setting")
-        if setting == "toggle_hotkey":
+        if setting in ("toggle_hotkey", "edit_hotkey"):
             keyboard.parse_hotkey(hotkey)  # raises ValueError before a bad name is saved
         config.save_updates(**{setting: hotkey})
         self.cfg[setting] = hotkey
@@ -301,11 +326,13 @@ class App:
             self.hold = _combo(hotkey)
         elif setting == "cancel_key":
             self.cancel = _combo(hotkey)
-        else:
+        elif setting == "toggle_hotkey":
             self.toggle = _combo(hotkey)
-        if setting == "toggle_hotkey" and self.toggle_hotkey_id is not None:
-            keyboard.remove_hotkey(self.toggle_hotkey_id)
-            self.toggle_hotkey_id = keyboard.add_hotkey(hotkey, self.on_toggle)
+        else:
+            self.edit = _combo(hotkey)
+        if self.hotkey_ids:  # not while a new shortcut is being recorded; end_key_capture() puts them back
+            self._remove_hotkeys()
+            self._add_hotkeys()
         self.down.clear()
         self.combo_active = False
 
@@ -342,7 +369,7 @@ class App:
         if self.window:
             self.window.update(f"Ready — speech model on {self.tr.device.upper()}")
         while True:
-            audio, allowance, target = self.jobs.get()
+            audio, allowance, target, editing = self.jobs.get()
             t = time.time()
             saved = moved = False
             try:
@@ -350,8 +377,18 @@ class App:
                 took = time.time() - t
                 while self.state == "recording" and self.mode == "hold":
                     time.sleep(0.02)  # the next dictation's hotkey is down; Ctrl+V would become Ctrl+Win+V
+                if editing:
+                    ok, message = self._edit_selection(raw, target)
+                    moved = message == _COPIED
+                    self._result("done" if ok else "info", message)
+                    self.log(f"{len(audio) / SAMPLE_RATE:.1f}s edit instruction -> {took:.2f}s: {message}")
+                    continue
                 undo, raw = textproc.undo_command(raw)
                 scratched = undo and self._scratch_last(allowance)
+                exe, title = apps.foreground()
+                if (not self.cfg["auto_paragraphs"] or self.cfg["insert_method"] == "type"
+                        or apps.matches(apps.TERMINALS, exe, title)):
+                    raw = raw.replace("\n\n", " ")  # only pauses put these here; "new paragraph" is still a word
                 text = textproc.clean(raw, self.cfg)
                 text = textproc.polish(text, self.cfg)
                 moved = target is not None and inputwatch.foreground() != target
@@ -368,17 +405,18 @@ class App:
                     if moved:
                         pyperclip.copy(text)
                     else:
+                        text = self._fit_cursor(text, allowance)
                         insert(text, self.cfg["insert_method"])
                         self._remember(text, allowance)
                     self.edit_watch += 1
                     if self.cfg["learn_hand_fixes"] and not moved:
-                        threading.Thread(target=self._watch_edits, args=(self.edit_watch, text.rstrip()),
+                        threading.Thread(target=self._watch_edits, args=(self.edit_watch, text.strip()),
                                          daemon=True).start()
                     try:
                         stats.record(text, len(audio) / SAMPLE_RATE)
                     except OSError as e:
                         self.log(f"stats not saved: {e}")
-                    self._result("done", "Copied, press Ctrl+V" if moved else "Done")
+                    self._result("done", _COPIED if moved else "Done")
                 elif undo:
                     self._result("done" if scratched else "info", "Scratched" if scratched else "Nothing to scratch")
                 else:
@@ -394,12 +432,61 @@ class App:
                         self.tr.load()  # retries GPU, falls back to CPU in auto mode
                     except Exception as reload_error:  # noqa: BLE001
                         self.log(f"reload failed: {type(reload_error).__name__}: {reload_error}")
-            with self.state_lock:
-                self.jobs.task_done()
-                if self.state == "busy" and not self.jobs.unfinished_tasks:
-                    self.state = "idle"
-            self._tray_status()
-            self._hide_soon(2.5 if moved else 0.6)
+            finally:
+                with self.state_lock:
+                    self.jobs.task_done()
+                    if self.state == "busy" and not self.jobs.unfinished_tasks:
+                        self.state = "idle"
+                self._tray_status()
+                self._hide_soon(2.5 if moved or editing else 0.6)
+
+    def _edit_selection(self, instruction, target):
+        """Change the selected text the way the user just asked. Returns (worked, message for the pill)."""
+        instruction = textproc.fix_words(" ".join(instruction.split()), self.cfg)
+        if not instruction:
+            return False, "Nothing heard"
+        window, seen = inputwatch.foreground(), inputwatch.seq
+        if target is not None and window != target:
+            return False, "Window changed"
+        if apps.matches(apps.TERMINALS, *apps.foreground()):
+            return False, "Can't edit here"
+        around = uia.cursor()
+        # Some apps don't report a selection, and copying with nothing selected takes the whole line in others.
+        text = around[1] if around else copy_selection()
+        if not text.strip():
+            return False, "Select text first"
+        if len(text) > MAX_EDIT_CHARS:
+            return False, "Too much text"
+        self._result("working", "Editing...")
+        try:
+            edited = textproc.edit(text, instruction, self.cfg)
+        except llm.Unavailable as e:
+            return False, str(e)
+        if not edited:
+            return False, "No change made"
+        try:
+            history.append(instruction, edited.strip(), self.cfg["history_days"])
+        except OSError as e:
+            self.log(f"history not saved: {e}")
+        while self.state == "recording" and self.mode == "hold":
+            time.sleep(0.02)
+        if inputwatch.foreground() != window or inputwatch.seq != seen:
+            pyperclip.copy(edited)  # the selection may be gone, so don't paste over something else
+            return True, _COPIED
+        insert(edited, "paste")
+        self.undo_stack.clear()  # "scratch that" can't bring the old text back; Ctrl+Z in the app can
+        self.edit_watch += 1
+        return True, "Edited"
+
+    def _fit_cursor(self, text, allowance):
+        """Add a space or drop a capital so the dictation reads on from the text around the cursor."""
+        if not self.cfg["fit_cursor"]:
+            return text
+        around = uia.cursor()
+        if around:
+            return textproc.fit(text, around[0], around[2])
+        # The app won't say what is there, but straight after a dictation the cursor follows that.
+        return textproc.fit(text, self.undo_stack[-1] if self._undo_ready(allowance) else None)
 
     def _format_for_app(self, text):
         """Shape the text for the app it's going into: emails get greeting and sign-off lines."""
@@ -432,6 +519,7 @@ class App:
         erase(len(text))
         self.undo_seq = inputwatch.seq
         self.log(f"Scratched {len(text)} characters")
+        time.sleep(0.1)  # let the app catch up before anything looks at what is left
         return True
 
     def _watch_edits(self, watch, dictated):
@@ -476,19 +564,16 @@ class App:
         self.cfg["microphone"] = name
         self.recorder.microphone = name
 
-    def set_email_formatting(self, on):
-        config.save_updates(email_formatting=bool(on))
-        self.cfg["email_formatting"] = bool(on)
+    def set_option(self, name, on):
+        """Save an on/off setting that the next dictation reads from self.cfg."""
+        config.save_updates(**{name: bool(on)})
+        self.cfg[name] = bool(on)
 
     def set_learn_hand_fixes(self, on):
         config.save_updates(learn_hand_fixes=bool(on))
         self.cfg["learn_hand_fixes"] = bool(on)
         if not on:
             self.edit_watch += 1  # stop watching the last dictation now
-
-    def set_live_words(self, on):
-        config.save_updates(live_words=bool(on))
-        self.cfg["live_words"] = bool(on)
 
     def set_overlay_style(self, style):
         """Save the speaking visual and switch the pill to it now, with a short preview when idle."""
@@ -702,13 +787,14 @@ class App:
         threading.Thread(target=self._update_loop, daemon=True).start()
         inputwatch.start()
         keyboard.hook(self.on_key)
-        try:
-            self.toggle_hotkey_id = keyboard.add_hotkey(self.cfg["toggle_hotkey"], self.on_toggle)
-        except ValueError as e:  # misspelled key in config.json
-            self.log(f"Bad toggle_hotkey, using the default: {e}")
-            self.cfg["toggle_hotkey"] = config.DEFAULTS["toggle_hotkey"]
-            self.toggle = _combo(self.cfg["toggle_hotkey"])
-            self.toggle_hotkey_id = keyboard.add_hotkey(self.cfg["toggle_hotkey"], self.on_toggle)
+        for setting in ("toggle_hotkey", "edit_hotkey"):
+            try:
+                keyboard.parse_hotkey(self.cfg[setting])
+            except ValueError as e:  # misspelled key in config.json
+                self.log(f"Bad {setting}, using the default: {e}")
+                self.cfg[setting] = config.DEFAULTS[setting]
+        self.toggle, self.edit = _combo(self.cfg["toggle_hotkey"]), _combo(self.cfg["edit_hotkey"])
+        self._add_hotkeys()
         self.log(f"Start-up: code loaded at {began:.1f}s, window built at {opened:.1f}s, "
                  f"shortcuts working at {_since_launch():.1f}s after launch.")
         if self.state == "loading":  # not if a dictation has started already
